@@ -1,0 +1,69 @@
+apply plugin: 'com.android.application'
+apply plugin: 'kotlin-android'
+
+android {
+    namespace 'dev.magpie.gateway'
+    compileSdk 34
+
+    defaultConfig {
+        applicationId 'dev.magpie.gateway'
+        minSdk 26
+        targetSdk 34
+        versionCode 1
+        versionName '0.1.5336'
+        ndk {
+            // 只打 arm64：Go 二进制是 GOARCH=arm64，x86 模拟器装不上也无所谓，
+            // 少一份 abi 就少一份被误装到不兼容设备的可能。
+            abiFilters 'arm64-v8a'
+        }
+    }
+
+    signingConfigs {
+        release {
+            def kp = new Properties()
+            def kf = rootProject.file('keystore.properties')
+            if (kf.exists()) {
+                kf.withInputStream { kp.load(it) }
+                storeFile rootProject.file(kp['storeFile'])
+                storePassword kp['storePassword']
+                keyAlias kp['keyAlias']
+                keyPassword kp['keyPassword']
+            }
+        }
+    }
+
+    buildTypes {
+        release {
+            minifyEnabled false
+            signingConfig signingConfigs.release
+        }
+        debug {
+            signingConfig signingConfigs.release
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+    kotlinOptions {
+        jvmTarget = '17'
+    }
+
+    // Go 二进制以 libmagpie.so 的名字塞进 jniLibs：只有 lib*.so 才会被打进
+    // APK 的 lib/<abi>/ 并解压到 nativeLibraryDir。useLegacyPackaging 让它在
+    // 安装时就解压落盘（Android 6+ 默认从 APK 内 mmap，exec 不了），
+    // 拿到一个真实路径才能复制出去执行。
+    packagingOptions {
+        jniLibs {
+            useLegacyPackaging true
+        }
+    }
+    androidResources {
+        noCompress 'so'
+    }
+}
+
+dependencies {
+    implementation 'org.jetbrains.kotlin:kotlin-stdlib:2.0.21'
+}

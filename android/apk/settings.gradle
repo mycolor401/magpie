@@ -1,0 +1,24 @@
+// 仓库顺序与 JiShu 工程一致：本地离线仓 → 阿里云镜像 → 官方兜底。
+// dl.google.com 在本机容器内经常解析失败，AGP 那一大批 jar 会在配置阶段全挂。
+pluginManagement {
+    repositories {
+        maven { url '/opt/maven-repo' }
+        maven { url 'https://maven.aliyun.com/repository/google' }
+        maven { url 'https://maven.aliyun.com/repository/public' }
+        maven { url 'https://maven.aliyun.com/repository/gradle-plugin' }
+        google()
+        mavenCentral()
+    }
+}
+dependencyResolutionManagement {
+    repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+    repositories {
+        maven { url '/opt/maven-repo' }
+        maven { url 'https://maven.aliyun.com/repository/google' }
+        maven { url 'https://maven.aliyun.com/repository/public' }
+        google()
+        mavenCentral()
+    }
+}
+rootProject.name = "MagpieGateway"
+include ':app'

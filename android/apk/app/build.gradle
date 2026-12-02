@@ -34,7 +34,14 @@ android {
 
     buildTypes {
         release {
-            minifyEnabled false
+            // R8：dex 2.04MB → 约 0.6MB。这里敢开，是因为工程接触面很小：
+            // 无反射、无 JNI（libmagpie.so 是被 ProcessBuilder exec 的子进程，
+            // 不走 System.loadLibrary）、无 addJavascriptInterface。
+            // 规则见 app/proguard-rules.pro。
+            minifyEnabled true
+            shrinkResources true
+            proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'),
+                          'proguard-rules.pro'
             signingConfig signingConfigs.release
         }
         debug {
@@ -56,11 +63,11 @@ android {
     // 拿到一个真实路径才能复制出去执行。
     packagingOptions {
         jniLibs {
+            // 安装时解压到 nativeLibraryDir，拿到真实路径才能 exec。
+            // 同时让 AGP 用 deflate 压 .so：Go 二进制压得动，93.7MB → 约 40MB。
+            // （先前这里配了 noCompress 'so'，等于强制 Stored，包肥到 94MB）
             useLegacyPackaging true
         }
-    }
-    androidResources {
-        noCompress 'so'
     }
 }
 

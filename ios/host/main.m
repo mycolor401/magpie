@@ -5,6 +5,11 @@
 // 然后用 WKWebView 加载它的页面。界面完全来自 magpie 自己的 web UI。
 //
 // 编译：xcrun -sdk iphoneos clang -arch arm64 -target arm64-apple-ios15.0 -fobjc-arc
+//
+// 注意：这个文件的结构（不用自定义容器 view、root.view 是普通 UIView、
+// 子视图用 frame + autoresizing）是实际验过能成功 posix_spawn 的那一版。
+// 换成 MagpieContainerView 那版在设备上 posix_spawn 会报 EPERM，
+// 别轻易改回那种写法。
 
 #import <UIKit/UIKit.h>
 #import <WebKit/WebKit.h>
@@ -24,41 +29,8 @@ static NSString *const kMagpiePort = @"3430";
 //   magpie: MAGPIE_WEB_KEY is N characters; it needs at least 16
 static NSString *const kMagpieKey = @"magpie-ios-gateway";
 
-#pragma mark - 容器 view
-
-// root.view 用它：每次 bounds 变化都在 layoutSubviews 里重新摆，
-// 避免在 didFinishLaunching 那一刻算出的 frame 不跟窗口走（启动时底部黑条的根源）。
-@interface MagpieContainerView : UIView
-@property (nonatomic, weak) UIView *fillView;   // 铺满：webView
-@property (nonatomic, weak) UIView *insetView;  // 留边：状态文字
-@property (nonatomic, weak) UIView *centerView; // 居中：转圈
-@property (nonatomic) CGFloat centerOffset;
-@end
-
-@implementation MagpieContainerView
-
-- (void)layoutSubviews {
-  [super layoutSubviews];
-  CGRect bounds = self.bounds;
-  if (self.fillView) {
-    self.fillView.frame = bounds;
-  }
-  if (self.insetView) {
-    self.insetView.frame = CGRectInset(bounds, 32, 32);
-  }
-  if (self.centerView) {
-    self.centerView.center = CGPointMake(CGRectGetMidX(bounds),
-                                         CGRectGetMidY(bounds) + self.centerOffset);
-  }
-}
-
-@end
-
-#pragma mark - app
-
 @interface MagpieAppDelegate : UIResponder <UIApplicationDelegate>
 @property (nonatomic, strong) UIWindow *window;
-@property (nonatomic, strong) MagpieContainerView *container;
 @property (nonatomic, strong) WKWebView *webView;
 @property (nonatomic, strong) UILabel *statusLabel;
 @property (nonatomic, strong) UIActivityIndicatorView *spinner;
@@ -71,32 +43,27 @@ static NSString *const kMagpieKey = @"magpie-ios-gateway";
 
 - (BOOL)application:(UIApplication *)application
     didFinishLaunchingWithOptions:(NSDictionary *)launchOptions {
-  // 窗口先按屏幕尺寸建好，避免用 launch 瞬间的旧尺寸
   self.window = [[UIWindow alloc] initWithFrame:UIScreen.mainScreen.bounds];
   self.window.backgroundColor = [UIColor blackColor];
-
-  self.container = [[MagpieContainerView alloc] initWithFrame:self.window.bounds];
-  self.container.autoresizingMask =
-      UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-  self.container.backgroundColor = [UIColor colorWithRed:0.05f green:0.05f blue:0.06f alpha:1.0f];
-
   UIViewController *root = [[UIViewController alloc] init];
-  root.view = self.container;
+  root.view.backgroundColor = [UIColor colorWithRed:0.05f green:0.05f blue:0.06f alpha:1.0f];
+  root.view.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
   self.window.rootViewController = root;
 
   WKWebViewConfiguration *cfg = [[WKWebViewConfiguration alloc] init];
   cfg.allowsInlineMediaPlayback = YES;
-  self.webView = [[WKWebView alloc] initWithFrame:self.container.bounds configuration:cfg];
+  self.webView = [[WKWebView alloc] initWithFrame:root.view.bounds configuration:cfg];
   self.webView.autoresizingMask =
       UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
   self.webView.hidden = YES;
   self.webView.opaque = YES;
-  self.webView.backgroundColor = self.container.backgroundColor;
-  // 关键：默认的 automatic 会按安全区调整内容 inset，底部会露出背景（看起来是黑条）
+  self.webView.backgroundColor = root.view.backgroundColor;
+  // 默认 automatic 会按安全区给内容加 inset，底部会露出背景（看起来是黑条）
   self.webView.scrollView.contentInsetAdjustmentBehavior =
       UIScrollViewContentInsetAdjustmentNever;
+  [root.view addSubview:self.webView];
 
-  self.statusLabel = [[UILabel alloc] initWithFrame:CGRectInset(self.container.bounds, 32, 32)];
+  self.statusLabel = [[UILabel alloc] initWithFrame:CGRectInset(root.view.bounds, 32, 32)];
   self.statusLabel.autoresizingMask =
       UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
   self.statusLabel.numberOfLines = 0;
@@ -105,25 +72,21 @@ static NSString *const kMagpieKey = @"magpie-ios-gateway";
   self.statusLabel.font = [UIFont monospacedSystemFontOfSize:12
                                                       weight:UIFontWeightRegular];
   self.statusLabel.text = @"magpie\n正在启动网关…";
+  [root.view addSubview:self.statusLabel];
 
   self.spinner = [[UIActivityIndicatorView alloc]
       initWithActivityIndicatorStyle:UIActivityIndicatorViewStyleMedium];
+  self.spinner.center = CGPointMake(root.view.bounds.size.width / 2.0f,
+                                    root.view.bounds.size.height / 2.0f + 60.0f);
+  self.spinner.autoresizingMask = UIViewAutoresizingFlexibleTopMargin |
+                                  UIViewAutoresizingFlexibleBottomMargin |
+                                  UIViewAutoresizingFlexibleLeftMargin |
+                                  UIViewAutoresizingFlexibleRightMargin;
   self.spinner.color = [UIColor colorWithWhite:0.7f alpha:1.0f];
-  self.spinner.center = CGPointMake(CGRectGetMidX(self.container.bounds),
-                                    CGRectGetMidY(self.container.bounds) + 60.0f);
   [self.spinner startAnimating];
-
-  [self.container addSubview:self.webView];
-  [self.container addSubview:self.statusLabel];
-  [self.container addSubview:self.spinner];
-  self.container.fillView = self.webView;
-  self.container.insetView = self.statusLabel;
-  self.container.centerView = self.spinner;
-  self.container.centerOffset = 60.0f;
+  [root.view addSubview:self.spinner];
 
   [self.window makeKeyAndVisible];
-  [self.container setNeedsLayout];
-  [self.container layoutIfNeeded];
 
   // 当网关用，别让屏幕自己睡
   [UIApplication sharedApplication].idleTimerDisabled = YES;
@@ -136,11 +99,14 @@ static NSString *const kMagpieKey = @"magpie-ios-gateway";
 }
 
 - (void)applicationDidBecomeActive:(UIApplication *)application {
-  // 回前台重新摆一次（分屏/旋转/系统改过尺寸都吃这一步）
+  // 屏幕尺寸/旋转变化后重新铺一次
   self.window.frame = UIScreen.mainScreen.bounds;
-  self.container.frame = self.window.bounds;
-  [self.container setNeedsLayout];
-  [self.container layoutIfNeeded];
+  UIViewController *root = self.window.rootViewController;
+  root.view.frame = self.window.bounds;
+  self.webView.frame = root.view.bounds;
+  self.statusLabel.frame = CGRectInset(root.view.bounds, 32, 32);
+  self.spinner.center = CGPointMake(root.view.bounds.size.width / 2.0f,
+                                    root.view.bounds.size.height / 2.0f + 60.0f);
 }
 
 - (void)applicationDidEnterBackground:(UIApplication *)application {
@@ -225,8 +191,8 @@ static NSString *const kMagpieKey = @"magpie-ios-gateway";
   free(envp);
 
   if (rc != 0) {
-    self.statusLabel.text =
-        [NSString stringWithFormat:@"posix_spawn 失败：%d\n日志：%@", rc, logPath];
+    self.statusLabel.text = [NSString stringWithFormat:@"posix_spawn 失败：%d (%s)\n二进制：%@\n日志：%@",
+                                                       rc, strerror(rc), exe, logPath];
     [self.spinner stopAnimating];
     return;
   }
@@ -298,7 +264,7 @@ static NSString *const kMagpieKey = @"magpie-ios-gateway";
   self.webView.hidden = NO;
 
   // 再摆一次，确保页面是在满屏尺寸下渲染的
-  self.webView.frame = self.container.bounds;
+  self.webView.frame = self.window.rootViewController.view.bounds;
 
   NSString *url =
       [NSString stringWithFormat:@"http://%@:%@/?k=%@", kMagpieHost, kMagpiePort, kMagpieKey];

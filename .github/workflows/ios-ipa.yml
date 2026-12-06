@@ -9,8 +9,8 @@ name: iOS IPA
 #   ipa    — macOS 上编 ObjC 壳，拼 Payload/magpie.app 出 IPA
 # macos-14（arm64）在这个仓库上不受支持（runner 配置被拒），改用 macos-latest。
 #
-# 壳的编译日志会被写进运行摘要（GITHUB_STEP_SUMMARY）：匿名也能看到，
-# 不用登录就能定位 clang 的报错。
+# 壳编译失败时，clang 的报错行会用 ::error:: 输出成 annotation，
+# 在运行页面的 Annotations 区就能看到（不需要登录）。
 
 on:
   workflow_dispatch:
@@ -84,40 +84,20 @@ jobs:
           xcrun -sdk iphoneos --show-sdk-path || true
           file build/ios/magpie || true
 
-      - name: Syntax check host
-        run: |
-          set -o pipefail
-          SDK="$(xcrun -sdk iphoneos --show-sdk-path)"
-          xcrun -sdk iphoneos clang -arch arm64 -target arm64-apple-ios15.0 \
-            -isysroot "$SDK" -fobjc-arc -fsyntax-only -Wall \
-            ios/host/main.m 2>&1 | tee build/ios/syntax.log
-
       - name: Build host app and pack IPA
         run: |
           set -o pipefail
-          bash ios/build-ipa.sh 2>&1 | tee build/ios/ipa-build.log
-
-      - name: Build log into summary
-        if: always()
-        run: |
-          {
-            echo "### ipa build log"
-            echo
-            echo '```'
-            if [ -f build/ios/ipa-build.log ]; then
-              tail -n 80 build/ios/ipa-build.log
-            else
-              echo '(ipa-build.log 没生成)'
-            fi
-            echo '```'
-            if [ -f build/ios/syntax.log ]; then
-              echo '### clang -fsyntax-only'
-              echo
-              echo '```'
-              tail -n 80 build/ios/syntax.log
-              echo '```'
-            fi
-          } >> "$GITHUB_STEP_SUMMARY"
+          rc=0
+          bash ios/build-ipa.sh > build/ios/ipa-build.log 2>&1 || rc=$?
+          if [ "$rc" -ne 0 ]; then
+            echo "::error::build-ipa.sh exit=$rc"
+            grep -n -iE "error|fatal|undefined|cannot|no such|not found" build/ios/ipa-build.log \
+              | head -n 5 | while IFS= read -r line; do echo "::error::$line"; done
+            tail -n 6 build/ios/ipa-build.log \
+              | while IFS= read -r line; do echo "::error::tail $line"; done
+            exit "$rc"
+          fi
+          cat build/ios/ipa-build.log
 
       - name: Result
         if: always()
@@ -143,6 +123,5 @@ jobs:
             build/ios/magpie-ios.ipa
             build/ios/ipa-info.txt
             build/ios/ipa-build.log
-            build/ios/syntax.log
           if-no-files-found: warn
           retention-days: 30

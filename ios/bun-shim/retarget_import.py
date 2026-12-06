@@ -1,125 +1,136 @@
 #!/usr/bin/env python3
-"""把 bun 里 _pthread_jit_write_protect_np 的绑定目标从 libSystem 改到 bunshim。
+"""把 bun 里那些符号的绑定目标从 libSystem 改到 bunshim。
 
-为什么需要这一步：
-  shim 已经作为 LC_LOAD_DYLIB 被加载了（DYLD_PRINT_LIBRARIES 能看到），但 still 报
-    Symbol not found: _pthread_jit_write_protect_np
-    Expected in: /usr/lib/libSystem.B.dylib
-  因为 macOS 二进制用 two-level namespace，符号绑定记了“去哪个库找”，
-  DYLD_FORCE_FLAT_NAMESPACE 在 iOS 上也改不了已有绑定。
+为什么需要：macOS 二进制用 two-level namespace，符号绑定里记了“去哪个库找”，
+shim 即使被加载也换不掉已有绑定（DYLD_FORCE_FLAT_NAMESPACE 在 iOS 上无效）。
+所以直接改 chained fixups 的 import 表，把 lib_ordinal 指向 shim。
 
-所以直接改 Mach-O 的 chained fixups import 表：找到这个符号的 import，
-把它的 lib_ordinal 改成 shim 在依赖列表里的序号。
+策略：解析 shim 实际导出的符号表，bun 的 import 里只要有同名符号，就把它
+重定向过去。这样 shim 加新符号不需要改这个脚本。
 
-用法：retarget_import.py <macho> <shim-basename>
+用法：retarget_import.py <macho> <shim-path>
 """
 import struct
 import sys
 
 MH_MAGIC_64 = 0xFEEDFACF
+LC_SYMTAB = 0x2
 LC_LOAD_DYLIB = 0xC
 LC_DYLD_CHAINED_FIXUPS = 0x80000034
-TARGET = b"_pthread_jit_write_protect_np"
+N_EXT = 0x01
+N_SECT = 0x0E
 
 
-def load_dylibs(data, ncmds):
-    names = []
+def walk_load_commands(data):
+    magic = struct.unpack_from("<I", data, 0)[0]
+    if magic != MH_MAGIC_64:
+        sys.exit(f"不是 64 位 Mach-O: {magic:#x}")
+    ncmds = struct.unpack_from("<I", data, 16)[0]
+    info = {"dylibs": [], "fixups": None, "symtab": None}
     off = 32
-    fixups = None
     for _ in range(ncmds):
         cmd, size = struct.unpack_from("<II", data, off)
         if cmd == LC_LOAD_DYLIB:
             name_off = struct.unpack_from("<I", data, off + 8)[0]
             end = data.index(b"\0", off + name_off)
-            names.append(data[off + name_off : end].decode("utf-8", "replace"))
+            info["dylibs"].append(data[off + name_off : end].decode("utf-8", "replace"))
         elif cmd == LC_DYLD_CHAINED_FIXUPS:
-            fixups = struct.unpack_from("<I", data, off + 8)[0]
+            info["fixups"] = struct.unpack_from("<I", data, off + 8)[0]
+        elif cmd == LC_SYMTAB:
+            info["symtab"] = struct.unpack_from("<IIII", data, off + 8)
         off += size
-    return names, fixups
+    return info
 
 
-def main(path, shim_name):
-    data = bytearray(open(path, "rb").read())
-    magic = struct.unpack_from("<I", data, 0)[0]
-    if magic != MH_MAGIC_64:
-        sys.exit(f"不是 64 位 Mach-O: {magic:#x}")
-    ncmds, _sizeofcmds = struct.unpack_from("<II", data, 16)
+def exported(data, info):
+    """shim 导出的外部定义符号（n_type 的 N_SECT | N_EXT）。"""
+    out = set()
+    if not info["symtab"]:
+        return out
+    symoff, nsyms, stroff, _strsize = info["symtab"]
+    for i in range(nsyms):
+        pos = symoff + i * 16
+        n_strx, n_type, _n_sect, _n_desc, _n_value = struct.unpack_from("<IBBHQ", data, pos)
+        if (n_type & N_EXT) and (n_type & 0x0E) == N_SECT:
+            end = data.index(b"\0", stroff + n_strx)
+            out.add(data[stroff + n_strx : end].decode("utf-8", "replace"))
+    return out
 
-    dylibs, fixups_off = load_dylibs(data, ncmds)
-    print("dylibs (ordinal 从 1 开始):")
+
+def main(macho_path, shim_path):
+    data = bytearray(open(macho_path, "rb").read())
+    shim = bytearray(open(shim_path, "rb").read())
+
+    shim_syms = exported(shim, walk_load_commands(shim))
+    print(f"shim 导出的符号 ({len(shim_syms)}):", sorted(shim_syms))
+
+    info = walk_load_commands(data)
+    dylibs = info["dylibs"]
+    print("bun 的依赖（ordinal 从 1）:")
     for i, n in enumerate(dylibs, 1):
         print(f"  {i}. {n}")
 
     ordinal = None
     for i, n in enumerate(dylibs, 1):
-        if shim_name in n:
+        if "bunshim" in n:
             ordinal = i
             break
     if ordinal is None:
-        sys.exit(f"依赖列表里没有 {shim_name}（先用 add_dylib.py 注入）")
+        sys.exit("依赖列表里没有 bunshim（先用 add_dylib.py 注入）")
     print(f"shim ordinal = {ordinal}")
 
-    if fixups_off is None:
-        sys.exit("没有 LC_DYLD_CHAINED_FIXUPS：这个 bun 用的是旧的 bind opcodes，需要另写方案")
+    if info["fixups"] is None:
+        sys.exit("没有 LC_DYLD_CHAINED_FIXUPS：这个 bun 用旧式 bind opcodes，需要另写方案")
 
+    base = info["fixups"]
     (
         version,
-        starts_off,
+        _starts,
         imports_off,
         symbols_off,
         imports_count,
         imports_format,
-        symbols_format,
-    ) = struct.unpack_from("<7I", data, fixups_off)
-    print(
-        f"chained fixups: version={version} imports={imports_count} "
-        f"imports_format={imports_format} symbols_format={symbols_format}"
-    )
+        _symbols_format,
+    ) = struct.unpack_from("<7I", data, base)
+    print(f"chained fixups: version={version} imports={imports_count} format={imports_format}")
 
-    imports_base = fixups_off + imports_off
-    symbols_base = fixups_off + symbols_off
-    patched = 0
+    imports_base = base + imports_off
+    symbols_base = base + symbols_off
+    patched, seen_jit = [], []
 
     for i in range(imports_count):
-        if imports_format == 1:  # DYLD_CHAINED_IMPORT (4 bytes)
+        if imports_format in (1, 2):
             pos = imports_base + i * 4
             raw = struct.unpack_from("<I", data, pos)[0]
-            lib_ord = raw & 0xFF
-            weak = (raw >> 8) & 1
-            name_off = raw >> 9
+            lib_ord, weak, name_off = raw & 0xFF, (raw >> 8) & 1, raw >> 9
             pack = lambda lo, w, no: struct.pack("<I", (no << 9) | (w << 8) | lo)
-        elif imports_format == 2:  # DYLD_CHAINED_IMPORT_ADDEND (4 bytes)
-            pos = imports_base + i * 4
-            raw = struct.unpack_from("<I", data, pos)[0]
-            lib_ord = raw & 0xFF
-            weak = (raw >> 8) & 1
-            name_off = raw >> 9
-            pack = lambda lo, w, no: struct.pack("<I", (no << 9) | (w << 8) | lo)
-        elif imports_format == 3:  # DYLD_CHAINED_IMPORT_ADDEND64 (8 bytes)
+        elif imports_format == 3:
             pos = imports_base + i * 8
             raw = struct.unpack_from("<Q", data, pos)[0]
-            lib_ord = raw & 0xFFFF
-            weak = (raw >> 16) & 1
-            name_off = raw >> 32
+            lib_ord, weak, name_off = raw & 0xFFFF, (raw >> 16) & 1, raw >> 32
             pack = lambda lo, w, no: struct.pack("<Q", (no << 32) | (w << 16) | lo)
         else:
             sys.exit(f"未支持的 imports_format={imports_format}")
 
         end = data.index(b"\0", symbols_base + name_off)
-        name = data[symbols_base + name_off : end]
-        if name == TARGET:
-            print(f"import[{i}] {name.decode()} lib_ordinal {lib_ord} -> {ordinal} (weak={weak})")
+        name = data[symbols_base + name_off : end].decode("utf-8", "replace")
+        if "jit" in name:
+            seen_jit.append(name)
+        if name in shim_syms and lib_ord != ordinal:
             data[pos : pos + len(pack(0, 0, 0))] = pack(ordinal, weak, name_off)
-            patched += 1
+            patched.append(f"{name}: {lib_ord} -> {ordinal}")
 
+    print("bun 里出现的 jit 相关 import:", sorted(set(seen_jit)))
+    for p in patched:
+        print("  " + p)
     if not patched:
-        sys.exit(f"import 表里没找到 {TARGET.decode()}")
+        print("没有可 retarget 的符号（shim 里的符号都没被 bun 引用？）")
 
-    open(path, "wb").write(data)
-    print(f"done, patched {patched} import(s)")
+    open(macho_path, "wb").write(data)
+    print(f"done, patched {len(patched)} import(s)")
 
 
 if __name__ == "__main__":
     if len(sys.argv) != 3:
-        sys.exit("用法: retarget_import.py <macho> <shim-basename>")
+        sys.exit("用法: retarget_import.py <macho> <shim-path>")
     main(sys.argv[1], sys.argv[2])

@@ -1,35 +1,31 @@
 // bunshim —— 让 macOS 版的 Bun 能在 iOS 上启动
 //
-// Bun 是 macOS 构建，引用了一个只存在于 macOS 11+ 的 API：
-//   void pthread_jit_write_protect_np(bool enabled)   // JIT 的 W^X 切换
-// iOS 的 libSystem 里没有这个符号，dyld 在启动绑定阶段就报：
-//   Symbol not found: _pthread_jit_write_protect_np
+// Bun 是 macOS 构建，引用了一些 macOS 11+/只存在于 libSystem 的 JIT 相关 API，
+// iOS 上没有。shim 把这些符号都提供一份，再配合 retarget_import.py
+// 把 bun 对这些符号的绑定目标改成 shim。
 //
-// 尝试过但没用：
-//  - fishhook 重定向（constructor 里的代码根本执行不到，dyld 先退出了）
-//  - dyld __interpose（replacee 要引用原函数，iOS 上没有 -> 链接/解析失败）
+// 已证实存在的：
+//   pthread_jit_write_protect_np            （W^X 切换）
+//   pthread_jit_write_protect_supported_np  （问支不支持）
 //
-// 最终做法：直接导出同名符号，靠 DYLD_FORCE_FLAT_NAMESPACE=1 让 dyld
-// 忽略 two-level namespace，按加载顺序用我们这个实现。
-//
-// 用法：
-//   DYLD_FORCE_FLAT_NAMESPACE=1 \
-//   DYLD_INSERT_LIBRARIES=/var/mobile/bin/bunshim.dylib \
-//   /var/mobile/bin/bun --version
+// 往后再报新符号，就往这里加一个实现，retarget 脚本会自动把导入表指向它。
 
 #include <stdbool.h>
 #include <stdio.h>
 
-// 同名导出；iOS 上不需要也不应该切 W^X，JIT 由越狱环境的内核补丁处理
+// JIT 写保护切换：iOS 上不需要显式切，交给越狱环境的内核补丁处理
 void pthread_jit_write_protect_np(bool enabled) {
   (void)enabled;
 }
 
-// 顺带把可能一起缺的几个 JIT 相关符号也提供上（有就满足，没有不影响）
 int pthread_jit_write_protect_supported_np(void) {
   return 1;
 }
 
+int pthread_jit_write_protect_supported(void) {
+  return 1;
+}
+
 __attribute__((constructor)) static void bunshim_init(void) {
-  fprintf(stderr, "[bunshim] loaded (flat-namespace shim)\n");
+  fprintf(stderr, "[bunshim] loaded\n");
 }

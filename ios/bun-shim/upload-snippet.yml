@@ -1,0 +1,14 @@
+      - name: Upload bun to release (gh)
+        if: success()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          ls -lh build/bun/
+          gh release upload ios-ipa \
+            build/bun/bun-ios-arm64.gz \
+            build/bun/bunshim.dylib \
+            build/bun/bun-setup.sh \
+            --clobber
+          echo "--- release assets ---"
+          gh release view ios-ipa --json assets -q '.assets[].name'

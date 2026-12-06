@@ -1,0 +1,9 @@
+Package: ai.usemagpie.app
+Name: magpie
+Version: 1.0-1
+Architecture: iphoneos-arm64e
+Description: magpie — 一个池化所有订阅的本地网关，界面是内置的 web UI
+Maintainer: mycolor401
+Author: mycolor401
+Section: Utilities
+Depends: firmware (>= 15.0)

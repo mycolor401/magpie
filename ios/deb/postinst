@@ -1,0 +1,66 @@
+#!/bin/sh
+# dpkg 安装后：给 app 内两个二进制签上 no-sandbox / platform-application，
+# 再让 SpringBoard 重新注册。idid 签是必须的：没有 no-sandbox 时，app 里的
+# posix_spawn 会被拒（界面报「posix_spawn 失败：1」）。
+set +e
+
+APP=""
+for cand in /Applications/magpie.app /var/jb/Applications/magpie.app; do
+  if [ -d "$cand" ]; then APP="$cand"; break; fi
+done
+
+if [ -z "$APP" ]; then
+  echo "postinst: 找不到 magpie.app，跳过签名"
+  exit 0
+fi
+echo "postinst: app = $APP"
+
+LDID="/var/jb/usr/bin/ldid"
+[ -x "$LDID" ] || LDID="$(command -v ldid 2>/dev/null)"
+
+ENTS="/tmp/magpie.ents.plist"
+cat > "$ENTS" <<'EOF'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>application-identifier</key>
+	<string>TROLLTROLL.*</string>
+	<key>com.apple.developer.team-identifier</key>
+	<string>TROLLTROLL</string>
+	<key>com.apple.private.security.container-required</key>
+	<string>ai.usemagpie.ios</string>
+	<key>com.apple.private.security.no-sandbox</key>
+	<true/>
+	<key>com.apple.private.security.storage.AppDataContainers</key>
+	<true/>
+	<key>platform-application</key>
+	<true/>
+	<key>get-task-allow</key>
+	<true/>
+	<key>keychain-access-groups</key>
+	<array>
+		<string>TROLLTROLL.*</string>
+		<string>com.apple.token</string>
+	</array>
+</dict>
+</plist>
+EOF
+
+if [ -x "$LDID" ]; then
+  "$LDID" -S"$ENTS" "$APP/MagpieHost"
+  "$LDID" -S"$ENTS" "$APP/magpie"
+  chmod 755 "$APP/MagpieHost" "$APP/magpie"
+else
+  echo "postinst: 没找到 ldid，app 可能起不来"
+fi
+rm -f "$ENTS"
+
+chown -R root:wheel "$APP" 2>/dev/null
+
+for u in /var/jb/usr/bin/uicache /usr/bin/uicache; do
+  if [ -x "$u" ]; then "$u" -p "$APP" >/dev/null 2>&1 && break; fi
+done
+
+echo "postinst: done"
+exit 0

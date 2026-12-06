@@ -1,18 +1,18 @@
-name: iOS IPA
+name: iOS app (deb)
 
-# 把 magpie 打成 iOS 能跑的东西：核心是 nogui 构建（和 Termux 那条路一样，
-# 纯 Go、不链 Wails/GTK），由内置的 web UI 提供界面。
+# 构出可以在 Sileo 里安装的越狱 app：/Applications/magpie.app。
 #
-# 踩过的坑（都记在这里，别再重复）：
-#  1. GOOS=darwin 纯 Go 二进制：编得出来，但 LC_BUILD_VERSION 平台是 macOS(1)，
-#     设备上 exec 直接 Killed: 9。
-#  2. GOOS=ios（强制 cgo）：编译失败，internal/dirent/watch_darwin.go 用 FSEvents，
-#     iOS SDK 里没有。
-#  3. 改走“darwin 二进制 + vtool 改平台”后能过平台检查，但新报：
-#     dyld: Library not loaded ...CoreFoundation.framework/Versions/A/CoreFoundation
-#     —— Go 在 darwin 上写的是 macOS 风格的 dylib 路径，iOS 没有 Versions/A 这一层。
-#     用 install_name_tool 把 /Versions/X/ 去掉就好了（已验证只有 CoreFoundation
-#     和 Security 两个）。
+# 为什么是 deb 而不是 IPA：TrollStore 安装 IPA 时会用它自己的 entitlements
+# 重签 app 内所有 Mach-O（application-identifier = TROLLTROLL.*，不带
+# no-sandbox），app 里的 posix_spawn 直接被拒（EPERM）；deb 由 postinst
+# 自己 ldid 签名，没人覆盖，实测壳能正常拉起 magpie。
+#
+# 两个 job：
+#   app — macOS 上编 magpie 二进制（纯 Go 交叉编 darwin/arm64）、vtool 改
+#         Mach-O 平台为 iOS、install_name_tool 改 dylib 路径、clang 编 ObjC 壳、
+#         sips 生成图标
+#   deb — ubuntu 上用 dpkg-deb 组装，Architecture 必须写 iphoneos-arm64e
+#         （这台设备 dpkg 系统架构是 arm64e），发到固定 tag 的 Release
 
 on:
   workflow_dispatch:
@@ -25,10 +25,13 @@ on:
 permissions:
   contents: write
 
+env:
+  VERSION: 1.0-${{ github.run_number }}
+
 jobs:
-  binary:
-    name: magpie (darwin/arm64, nogui)
-    runs-on: ubuntu-latest
+  app:
+    name: magpie.app (arm64)
+    runs-on: macos-latest
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
@@ -44,169 +47,162 @@ jobs:
           go run ./build/assetpack internal/gui/assets internal/gui/assets.zip
           ls -lh internal/gui/assets.zip
 
-      - name: Build magpie (darwin/arm64)
+      - name: Build magpie binary (darwin/arm64)
         run: |
           set -euo pipefail
-          mkdir -p build/ios
+          mkdir -p build/app
           CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 \
             go build -tags "nogui packedassets grpcnotrace" -trimpath \
-              -ldflags="-s -w -X main.version=ios-ipa" \
-              -o build/ios/magpie-darwin .
-          file build/ios/magpie-darwin
-          ls -lh build/ios/magpie-darwin
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: magpie-darwin-arm64
-          path: build/ios/magpie-darwin
-          retention-days: 30
-
-  ipa:
-    name: IPA
-    needs: binary
-    runs-on: macos-latest
-    timeout-minutes: 40
-    steps:
-      - uses: actions/checkout@v4
-
-      - uses: actions/download-artifact@v4
-        with:
-          name: magpie-darwin-arm64
-          path: build/ios
+              -ldflags="-s -w -X main.version=${{ env.VERSION }}" \
+              -o build/app/magpie-darwin .
+          file build/app/magpie-darwin
 
       - name: Retarget Mach-O to iOS
         run: |
           set -o pipefail
           rc=0
           xcrun vtool -set-build-version ios 15.0 15.0 -replace \
-            -output build/ios/magpie build/ios/magpie-darwin > build/ios/vtool.log 2>&1 || rc=$?
+            -output build/app/magpie build/app/magpie-darwin > /tmp/vtool.log 2>&1 || rc=$?
           if [ "$rc" -ne 0 ]; then
             echo "::warning::-replace 失败，改用新增 LC_BUILD_VERSION"
-            cat build/ios/vtool.log
+            cat /tmp/vtool.log
             xcrun vtool -set-build-version ios 15.0 15.0 \
-              -output build/ios/magpie build/ios/magpie-darwin
+              -output build/app/magpie build/app/magpie-darwin
           fi
-          ls -lh build/ios/magpie
+          ls -lh build/app/magpie
 
       - name: Fix dylib paths for iOS
         run: |
           set -o pipefail
-          echo "--- before ---"
-          otool -L build/ios/magpie || true
-          changed=0
-          for lib in $(otool -L build/ios/magpie | tail -n +2 | awk '{print $1}'); do
+          for lib in $(otool -L build/app/magpie | tail -n +2 | awk '{print $1}'); do
             case "$lib" in
               */Versions/*/*)
                 new=$(printf '%s' "$lib" | sed -E 's#/Versions/[A-Za-z]+/#/#')
                 echo "change: $lib -> $new"
-                xcrun install_name_tool -change "$lib" "$new" build/ios/magpie || echo "::error::install_name_tool 失败: $lib"
-                changed=$((changed+1))
-                ;;
-              /usr/lib/*|@*)
-                ;;
-              *)
-                echo "::warning::未处理的依赖路径: $lib"
+                xcrun install_name_tool -change "$lib" "$new" build/app/magpie || echo "::error::install_name_tool 失败: $lib"
                 ;;
             esac
           done
-          echo "changed $changed dylib path(s)"
-          echo "--- after ---"
-          otool -L build/ios/magpie || true
-          file build/ios/magpie
+          otool -L build/app/magpie || true
 
       - name: Check Mach-O platform
         run: |
-          python3 - build/ios/magpie <<'PY'
+          python3 - build/app/magpie <<'PY'
           import struct, sys
-          path = sys.argv[1]
-          data = open(path, 'rb').read(1 << 20)
+          data = open(sys.argv[1], 'rb').read(1 << 20)
           ncmds = struct.unpack_from('<I', data, 16)[0]
           off = 32
-          names = {1: 'macOS', 2: 'iOS', 6: 'MacCatalyst', 7: 'iOSSimulator'}
-          seen = False
           for _ in range(ncmds):
               cmd, size = struct.unpack_from('<II', data, off)
               if cmd == 0x32:
                   plat, minos = struct.unpack_from('<II', data, off + 8)
-                  print('LC_BUILD_VERSION platform=%d (%s) minos=%d.%d.%d'
-                        % (plat, names.get(plat, '?'), minos >> 16, (minos >> 8) & 0xff, minos & 0xff))
-                  seen = True
+                  print('LC_BUILD_VERSION platform=%d minos=%d.%d.%d' % (plat, minos >> 16, (minos >> 8) & 0xff, minos & 0xff))
                   if plat != 2:
                       sys.exit('platform is not iOS')
+                  sys.exit(0)
               off += size
-          if not seen:
-              sys.exit('no LC_BUILD_VERSION')
+          sys.exit('no LC_BUILD_VERSION')
           PY
 
-      - name: Build host app and pack IPA
+      - name: Build host and icons
         run: |
-          set -o pipefail
-          rc=0
-          bash ios/build-ipa.sh > build/ios/ipa-build.log 2>&1 || rc=$?
-          if [ "$rc" -ne 0 ]; then
-            echo "::error::build-ipa.sh exit=$rc"
-            grep -n -iE "error|fatal|undefined|cannot|no such|not found|301" build/ios/ipa-build.log \
-              | head -n 5 | while IFS= read -r line; do echo "::error::$line"; done
-            tail -n 6 build/ios/ipa-build.log \
-              | while IFS= read -r line; do echo "::error::tail $line"; done
-            exit "$rc"
+          set -euo pipefail
+          SDK="$(xcrun -sdk iphoneos --show-sdk-path)"
+          xcrun -sdk iphoneos clang \
+            -arch arm64 -target arm64-apple-ios15.0 -isysroot "$SDK" \
+            -fobjc-arc -O2 -Wall -Wno-unused-parameter \
+            -framework Foundation -framework UIKit -framework CoreGraphics \
+            -framework QuartzCore -framework WebKit -framework AVFoundation \
+            -framework CoreMedia -framework CoreVideo -framework AudioToolbox \
+            -o build/app/MagpieHost ios/host/main.m
+          file build/app/MagpieHost
+          ICON=""
+          for cand in site/public/img/icon-1024.png site/public/img/icon-256.png internal/gui/icon-1024.png; do
+            if [ -f "$cand" ]; then ICON="$cand"; break; fi
+          done
+          if [ -z "$ICON" ]; then
+            echo "::error::找不到图标源文件"
+            exit 1
           fi
-          cat build/ios/ipa-build.log
+          echo "icon: $ICON"
+          sips -z 120 120 "$ICON" --out build/app/AppIcon60x60@2x.png >/dev/null
+          sips -z 180 180 "$ICON" --out build/app/AppIcon60x60@3x.png >/dev/null
+          sips -z 1024 1024 "$ICON" --out build/app/AppIcon1024.png >/dev/null
+          ls -lh build/app
 
-      - name: Stage release assets
-        if: success()
+      - uses: actions/upload-artifact@v4
+        with:
+          name: magpie-app
+          path: build/app/**
+          retention-days: 30
+
+  deb:
+    name: deb
+    needs: app
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: magpie-app
+          path: build/app
+
+      - name: Assemble deb
         run: |
-          cp build/ios/magpie build/ios/magpie-ios-arm64
-          gzip -9 -c build/ios/magpie > build/ios/magpie-ios-arm64.gz
-          ls -lh build/ios/magpie-ios.ipa build/ios/magpie-ios-arm64 build/ios/magpie-ios-arm64.gz
+          set -euo pipefail
+          APP="build/deb/Applications/magpie.app"
+          mkdir -p "$APP" build/deb/DEBIAN dist
+
+          cp ios/host/Info.plist "$APP/Info.plist"
+          cp build/app/MagpieHost "$APP/MagpieHost"
+          cp build/app/magpie "$APP/magpie"
+          cp build/app/AppIcon60x60@2x.png "$APP/"
+          cp build/app/AppIcon60x60@3x.png "$APP/"
+          cp build/app/AppIcon1024.png "$APP/"
+          chmod 755 "$APP/MagpieHost" "$APP/magpie"
+          chmod 644 "$APP/Info.plist" "$APP"/*.png
+
+          cp ios/deb/control build/deb/DEBIAN/control
+          sed -i "s/^Version:.*/Version: ${{ env.VERSION }}/" build/deb/DEBIAN/control
+          cp ios/deb/postinst build/deb/DEBIAN/postinst
+          chmod 755 build/deb/DEBIAN/postinst
+
+          dpkg-deb -Zxz --root-owner-group -b build/deb dist/magpie-ios.deb
+          echo "--- info ---"
+          dpkg-deb -I dist/magpie-ios.deb | head -15
+          echo "--- contents ---"
+          dpkg-deb -c dist/magpie-ios.deb | awk '{print $1, $3, $6}'
+          ls -lh dist/magpie-ios.deb
 
       - name: Publish to release
         if: success()
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ios-ipa
-          name: magpie iOS 产物 (latest)
+          name: magpie iOS (越狱 deb)
           body: |
-            自动构建的 magpie iOS 产物（platform=iOS，dylib 路径已改成 iOS 的）。
+            magpie 的 iOS 越狱 app。
 
-            - `magpie-ios.ipa`：magpie + WKWebView 壳，TrollStore 安装
-            - `magpie-ios-arm64`：裸二进制（86 MB），越狱侧用：
-              `/var/mobile/bin/magpie` → `ldid -S<ents>` 签名 → launchd
-            - `magpie-ios-arm64.gz`：同一个二进制的 gzip（约 39 MB），手机省一半流量
-            - 页面：`http://127.0.0.1:3430/?k=magpie-ios`，网关 `127.0.0.1:3425`
-          files: |
-            build/ios/magpie-ios.ipa
-            build/ios/magpie-ios-arm64
-            build/ios/magpie-ios-arm64.gz
-            build/ios/ipa-info.txt
+            **安装**：下载 `magpie-ios.deb`，在 Sileo 里安装（或在 Filza 里点开选 Sileo），
+            装完桌面出现 magpie 图标，点开就是内置 web UI，key 已自动带好。
+
+            为什么是 deb 而不是 IPA：TrollStore 安装 IPA 时会用自己的 entitlements
+            重签 app 内所有 Mach-O（不带 no-sandbox），app 里的 posix_spawn 会被拒
+            （EPERM）；deb 由 postinst 自己 ldid 签名，没人覆盖，壳能正常拉起 magpie。
+
+            - 页面：`http://127.0.0.1:3430/?k=magpie-ios-gateway`
+            - 网关：`http://127.0.0.1:3425`
+            - 需要在 Sileo 里填 key（Providers → Add provider）
+          files: dist/magpie-ios.deb
           draft: false
           prerelease: false
-
-      - name: Result
-        if: always()
-        run: |
-          {
-            echo "### result"
-            echo
-            if [ -f build/ios/magpie-ios.ipa ]; then
-              echo '```'
-              ls -lh build/ios/magpie-ios.ipa build/ios/magpie-ios-arm64.gz 2>/dev/null || true
-              otool -L build/ios/magpie 2>/dev/null | head -8 || true
-              echo '```'
-              echo 'IPA: https://github.com/mycolor401/magpie/releases/download/ios-ipa/magpie-ios.ipa'
-              echo 'gz:  https://github.com/mycolor401/magpie/releases/download/ios-ipa/magpie-ios-arm64.gz'
-            else
-              echo 'IPA 没有产出。'
-            fi
-          } >> "$GITHUB_STEP_SUMMARY"
 
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: magpie-ios-ipa
-          path: |
-            build/ios/magpie-ios.ipa
-            build/ios/ipa-build.log
-            build/ios/vtool.log
+          name: magpie-ios-deb
+          path: dist/magpie-ios.deb
           if-no-files-found: warn
           retention-days: 30

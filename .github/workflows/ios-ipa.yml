@@ -1,0 +1,105 @@
+name: iOS IPA
+
+# 把 magpie 打成 iOS 可用的 IPA：核心是 nogui 构建（和 Termux 那条路一样，
+# 纯 Go、不链 Wails/GTK），由内置的 web UI 提供界面，再用一个极小的
+# WKWebView 壳把它装成 app。
+#
+# 手动触发：Actions → iOS IPA → Run workflow
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ ios-ipa ]
+    paths:
+      - "ios/**"
+      - ".github/workflows/ios-ipa.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  ipa:
+    runs-on: macos-14
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Show toolchain
+        run: |
+          go version
+          xcodebuild -version
+          xcrun -sdk iphoneos --show-sdk-path
+
+      - name: Pack embedded UI assets
+        run: |
+          set -euo pipefail
+          go run ./build/assetpack internal/gui/assets internal/gui/assets.zip
+          ls -lh internal/gui/assets.zip
+
+      - name: Build magpie for iOS (arm64)
+        run: |
+          set -euo pipefail
+          SDK="$(xcrun -sdk iphoneos --show-sdk-path)"
+          mkdir -p build/ios
+          echo "iphoneos SDK: $SDK"
+
+          # 首选 GOOS=ios：Mach-O 平台标识就是 IOS，posix_spawn 最稳。
+          # nogui 构建本身是纯 Go 的，cgo 只是为了 ios 这个 port 能过。
+          set +e
+          CGO_ENABLED=1 GOOS=ios GOARCH=arm64 \
+            CC="$(xcrun -sdk iphoneos -f clang)" \
+            CGO_CFLAGS="-arch arm64 -target arm64-apple-ios15.0 -isysroot $SDK" \
+            CGO_LDFLAGS="-arch arm64 -target arm64-apple-ios15.0 -isysroot $SDK" \
+            go build -tags "nogui packedassets grpcnotrace" -trimpath \
+              -ldflags="-s -w -X main.version=ios-ipa" \
+              -o build/ios/magpie . > build/ios/build-ios.log 2>&1
+          rc=$?
+          set -e
+          if [ $rc -ne 0 ]; then
+            echo "::warning::GOOS=ios 编译失败，回退到 darwin/arm64 纯 Go 二进制"
+            tail -n 100 build/ios/build-ios.log
+            CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 \
+              go build -tags "nogui packedassets grpcnotrace" -trimpath \
+                -ldflags="-s -w -X main.version=ios-ipa" \
+                -o build/ios/magpie .
+          fi
+
+          file build/ios/magpie
+          ls -lh build/ios/magpie
+          echo "--- LC_BUILD_VERSION ---"
+          otool -l build/ios/magpie | grep -A6 LC_BUILD_VERSION | head -40 || true
+
+      - name: Build host app and pack IPA
+        run: bash ios/build-ipa.sh
+
+      - name: Summary
+        if: always()
+        run: |
+          {
+            echo "### iOS IPA"
+            echo
+            if [ -f build/ios/magpie ]; then
+              echo '```'
+              file build/ios/magpie
+              ls -lh build/ios/magpie build/ios/magpie-ios.ipa 2>/dev/null || true
+              echo '```'
+            else
+              echo 'magpie 二进制没有产出，看上面的日志。'
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: magpie-ios-ipa
+          path: |
+            build/ios/magpie-ios.ipa
+            build/ios/*.log
+            build/ios/*.txt
+          if-no-files-found: warn
+          retention-days: 30

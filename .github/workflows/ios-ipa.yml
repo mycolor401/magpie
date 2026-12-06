@@ -9,7 +9,8 @@ name: iOS IPA
 #   ipa    — macOS 上编 ObjC 壳，拼 Payload/magpie.app 出 IPA
 # macos-14（arm64）在这个仓库上不受支持（runner 配置被拒），改用 macos-latest。
 #
-# 手动触发：Actions → iOS IPA → Run workflow
+# 壳的编译日志会被写进运行摘要（GITHUB_STEP_SUMMARY）：匿名也能看到，
+# 不用登录就能定位 clang 的报错。
 
 on:
   workflow_dispatch:
@@ -81,16 +82,48 @@ jobs:
           sw_vers
           xcodebuild -version || true
           xcrun -sdk iphoneos --show-sdk-path || true
-          file build/ios/magpie
+          file build/ios/magpie || true
+
+      - name: Syntax check host
+        run: |
+          set -o pipefail
+          SDK="$(xcrun -sdk iphoneos --show-sdk-path)"
+          xcrun -sdk iphoneos clang -arch arm64 -target arm64-apple-ios15.0 \
+            -isysroot "$SDK" -fobjc-arc -fsyntax-only -Wall \
+            ios/host/main.m 2>&1 | tee build/ios/syntax.log
 
       - name: Build host app and pack IPA
-        run: bash ios/build-ipa.sh
+        run: |
+          set -o pipefail
+          bash ios/build-ipa.sh 2>&1 | tee build/ios/ipa-build.log
 
-      - name: Summary
+      - name: Build log into summary
         if: always()
         run: |
           {
-            echo "### iOS IPA"
+            echo "### ipa build log"
+            echo
+            echo '```'
+            if [ -f build/ios/ipa-build.log ]; then
+              tail -n 80 build/ios/ipa-build.log
+            else
+              echo '(ipa-build.log 没生成)'
+            fi
+            echo '```'
+            if [ -f build/ios/syntax.log ]; then
+              echo '### clang -fsyntax-only'
+              echo
+              echo '```'
+              tail -n 80 build/ios/syntax.log
+              echo '```'
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Result
+        if: always()
+        run: |
+          {
+            echo "### result"
             echo
             if [ -f build/ios/magpie-ios.ipa ]; then
               echo '```'
@@ -98,7 +131,7 @@ jobs:
               cat build/ios/ipa-info.txt 2>/dev/null || true
               echo '```'
             else
-              echo 'IPA 没有产出，看上面的日志。'
+              echo 'IPA 没有产出。'
             fi
           } >> "$GITHUB_STEP_SUMMARY"
 
@@ -109,5 +142,7 @@ jobs:
           path: |
             build/ios/magpie-ios.ipa
             build/ios/ipa-info.txt
+            build/ios/ipa-build.log
+            build/ios/syntax.log
           if-no-files-found: warn
           retention-days: 30

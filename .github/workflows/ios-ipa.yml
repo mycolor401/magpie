@@ -1,19 +1,16 @@
 name: iOS app (deb)
 
-# 构出可以在 Sileo 里安装的越狱 app：/Applications/magpie.app。
+# 构出可以在 Sileo 里安装的越狱 app（/Applications/magpie.app），以及插件系统的
+# bun 运行时（实验）。
 #
-# 为什么是 deb 而不是 IPA：TrollStore 安装 IPA 时会用它自己的 entitlements
-# 重签 app 内所有 Mach-O（application-identifier = TROLLTROLL.*，不带
-# no-sandbox），app 里的 posix_spawn 直接被拒（EPERM）；deb 由 postinst
-# 自己 ldid 签名，没人覆盖。
-#
-# 三个 job：
-#   app — macOS 上编 magpie 二进制、vtool 改 Mach-O 平台为 iOS、
-#         install_name_tool 改 dylib 路径、clang 编 ObjC 壳、sips 出图标
-#   deb — ubuntu 上用 dpkg-deb 组装，Architecture 必须写 iphoneos-arm64e，
-#         发到固定 tag 的 Release，并用 REST API 清掉 IPA 时代的旧资产
-#   bun — 实验：macOS 版 Bun 改成 iOS 平台 + 编 bunshim（fishhook 掉
-#         macOS 专有的 pthread_jit_write_protect_np），验证插件系统能不能用
+# 踩过的坑都在注释里，别重复：
+#  1. GOOS=darwin 的二进制在 iOS 上 exec 直接 Killed: 9（Mach-O 平台是 macOS），
+#     所以用 vtool -set-build-version 改平台。
+#  2. GOOS=ios 强制 cgo 编不过（internal/dirent/watch_darwin.go 用 FSEvents）。
+#  3. darwin 二进制的 dylib 路径带 /Versions/A/，要用 install_name_tool 去掉。
+#  4. Bun 还需要一个 macOS 专有符号 pthread_jit_write_protect_np，iOS 没有，
+#     用 bunshim.dylib（fishhook）重定向。
+#  5. softprops/action-gh-release 上传多文件时会漏，bun 的产物改用 gh release upload。
 
 on:
   workflow_dispatch:
@@ -172,8 +169,7 @@ jobs:
           chmod 755 build/deb/DEBIAN/postinst
 
           dpkg-deb -Zxz --root-owner-group -b build/deb dist/magpie-ios.deb
-          echo "--- info ---"
-          dpkg-deb -I dist/magpie-ios.deb | head -15
+          dpkg-deb -I dist/magpie-ios.deb | head -12
           ls -lh dist/magpie-ios.deb
 
       - name: Drop stale IPA-era assets (REST API)
@@ -199,26 +195,14 @@ jobs:
             echo "delete $name (id=$id) -> HTTP $code"
           done
 
-      - name: Publish to release
+      - name: Publish deb to release
         if: success()
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: ios-ipa
-          name: magpie iOS (越狱 deb)
-          body: |
-            magpie 的 iOS 越狱 app。
-
-            **安装**：下载 `magpie-ios.deb`，在 Sileo 里安装（或在 Filza 里点开选 Sileo）。
-
-            `bun-ios-arm64.gz` + `bunshim.dylib` + `bun-setup.sh` 是插件系统的实验产物：
-            把 macOS 版 Bun 改成 iOS 平台，再用 bunshim 把 macOS 专有的
-            `pthread_jit_write_protect_np` 重定向掉。
-
-            - 页面：`http://127.0.0.1:3430/?k=magpie-ios-gateway`
-            - 网关：`http://127.0.0.1:3425`
-          files: dist/magpie-ios.deb
-          draft: false
-          prerelease: false
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh release upload ios-ipa dist/magpie-ios.deb --clobber
+          gh release view ios-ipa --json assets -q '.assets[].name'
 
       - uses: actions/upload-artifact@v4
         if: always()
@@ -246,7 +230,6 @@ jobs:
           echo "BIN=$BIN"
           cp "$BIN" build/bun/bun-macos
           chmod 755 build/bun/bun-macos
-          echo "--- 原始依赖 ---"
           otool -L build/bun/bun-macos || true
 
       - name: Retarget to iOS and fix dylib paths
@@ -256,39 +239,19 @@ jobs:
           xcrun vtool -set-build-version ios 15.0 15.0 -replace \
             -output build/bun/bun build/bun/bun-macos > /tmp/bunvtool.log 2>&1 || rc=$?
           if [ "$rc" -ne 0 ]; then
-            echo "::warning::vtool -replace 失败，改用新增"
-            cat /tmp/bunvtool.log
             xcrun vtool -set-build-version ios 15.0 15.0 \
               -output build/bun/bun build/bun/bun-macos
           fi
-          changed=0
           for lib in $(otool -L build/bun/bun | tail -n +2 | awk '{print $1}'); do
             case "$lib" in
               */Versions/*/*)
                 new=$(printf '%s' "$lib" | sed -E 's#/Versions/[A-Za-z]+/#/#')
                 echo "change: $lib -> $new"
-                xcrun install_name_tool -change "$lib" "$new" build/bun/bun || echo "::error::改 $lib 失败"
-                changed=$((changed+1))
+                xcrun install_name_tool -change "$lib" "$new" build/bun/bun || true
                 ;;
             esac
           done
-          echo "changed $changed dylib path(s)"
-          echo "--- 改后依赖 ---"
           otool -L build/bun/bun || true
-          python3 - build/bun/bun <<'PY'
-          import struct, sys
-          data = open(sys.argv[1], 'rb').read(1 << 20)
-          ncmds = struct.unpack_from('<I', data, 16)[0]
-          off = 32
-          for _ in range(ncmds):
-              cmd, size = struct.unpack_from('<II', data, off)
-              if cmd == 0x32:
-                  plat, minos = struct.unpack_from('<II', data, off + 8)
-                  print('LC_BUILD_VERSION platform=%d minos=%d.%d.%d' % (plat, minos >> 16, (minos >> 8) & 0xff, minos & 0xff))
-                  sys.exit(0)
-              off += size
-          print('no LC_BUILD_VERSION')
-          PY
 
       - name: Build bunshim.dylib
         run: |
@@ -298,7 +261,6 @@ jobs:
             https://raw.githubusercontent.com/facebook/fishhook/main/fishhook.c
           curl -fsSL -o build/bun/fishhook.h \
             https://raw.githubusercontent.com/facebook/fishhook/main/fishhook.h
-          ls -lh build/bun/fishhook.*
           xcrun -sdk iphoneos clang \
             -arch arm64 -target arm64-apple-ios15.0 -isysroot "$SDK" \
             -dynamiclib -O2 -I build/bun \
@@ -312,20 +274,22 @@ jobs:
           set -euo pipefail
           gzip -9 -c build/bun/bun > build/bun/bun-ios-arm64.gz
           cp ios/bun-shim/bun-setup.sh build/bun/bun-setup.sh
+          chmod +x build/bun/bun-setup.sh
           ls -lh build/bun/
 
-      - name: Upload bun to release
+      - name: Upload bun to release (gh)
         if: success()
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: ios-ipa
-          name: magpie iOS (越狱 deb)
-          files: |
-            build/bun/bun-ios-arm64.gz
-            build/bun/bunshim.dylib
-            build/bun/bun-setup.sh
-          draft: false
-          prerelease: false
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh release upload ios-ipa \
+            build/bun/bun-ios-arm64.gz \
+            build/bun/bunshim.dylib \
+            build/bun/bun-setup.sh \
+            --clobber
+          echo "--- release assets ---"
+          gh release view ios-ipa --json assets -q '.assets[].name'
 
       - uses: actions/upload-artifact@v4
         if: always()

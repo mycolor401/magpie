@@ -4,6 +4,11 @@ name: iOS IPA
 # 纯 Go、不链 Wails/GTK），由内置的 web UI 提供界面，再用一个极小的
 # WKWebView 壳把它装成 app。
 #
+# 分两个 job：
+#   binary — ubuntu 上交叉编译 darwin/arm64（纯 Go，CGO_ENABLED=0）
+#   ipa    — macOS 上编 ObjC 壳，拼 Payload/magpie.app 出 IPA
+# macos-14（arm64）在这个仓库上不受支持（runner 配置被拒），改用 macos-latest。
+#
 # 手动触发：Actions → iOS IPA → Run workflow
 
 on:
@@ -18,9 +23,10 @@ permissions:
   contents: read
 
 jobs:
-  ipa:
-    runs-on: macos-14
-    timeout-minutes: 60
+  binary:
+    name: magpie (darwin/arm64, nogui)
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
 
@@ -30,10 +36,7 @@ jobs:
           cache: true
 
       - name: Show toolchain
-        run: |
-          go version
-          xcodebuild -version
-          xcrun -sdk iphoneos --show-sdk-path
+        run: go version
 
       - name: Pack embedded UI assets
         run: |
@@ -41,38 +44,44 @@ jobs:
           go run ./build/assetpack internal/gui/assets internal/gui/assets.zip
           ls -lh internal/gui/assets.zip
 
-      - name: Build magpie for iOS (arm64)
+      - name: Build magpie (darwin/arm64)
         run: |
           set -euo pipefail
-          SDK="$(xcrun -sdk iphoneos --show-sdk-path)"
           mkdir -p build/ios
-          echo "iphoneos SDK: $SDK"
-
-          # 首选 GOOS=ios：Mach-O 平台标识就是 IOS，posix_spawn 最稳。
-          # nogui 构建本身是纯 Go 的，cgo 只是为了 ios 这个 port 能过。
-          set +e
-          CGO_ENABLED=1 GOOS=ios GOARCH=arm64 \
-            CC="$(xcrun -sdk iphoneos -f clang)" \
-            CGO_CFLAGS="-arch arm64 -target arm64-apple-ios15.0 -isysroot $SDK" \
-            CGO_LDFLAGS="-arch arm64 -target arm64-apple-ios15.0 -isysroot $SDK" \
+          # nogui 是纯 Go 的（和 Termux 同一个构建），所以能在 linux 上交叉编译出
+          # 给 iOS 跑的 arm64 Mach-O；iOS 内核就是 Darwin。
+          CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 \
             go build -tags "nogui packedassets grpcnotrace" -trimpath \
               -ldflags="-s -w -X main.version=ios-ipa" \
-              -o build/ios/magpie . > build/ios/build-ios.log 2>&1
-          rc=$?
-          set -e
-          if [ $rc -ne 0 ]; then
-            echo "::warning::GOOS=ios 编译失败，回退到 darwin/arm64 纯 Go 二进制"
-            tail -n 100 build/ios/build-ios.log
-            CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 \
-              go build -tags "nogui packedassets grpcnotrace" -trimpath \
-                -ldflags="-s -w -X main.version=ios-ipa" \
-                -o build/ios/magpie .
-          fi
-
+              -o build/ios/magpie .
           file build/ios/magpie
           ls -lh build/ios/magpie
-          echo "--- LC_BUILD_VERSION ---"
-          otool -l build/ios/magpie | grep -A6 LC_BUILD_VERSION | head -40 || true
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: magpie-darwin-arm64
+          path: build/ios/magpie
+          retention-days: 30
+
+  ipa:
+    name: IPA
+    needs: binary
+    runs-on: macos-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: magpie-darwin-arm64
+          path: build/ios
+
+      - name: Show runner
+        run: |
+          sw_vers
+          xcodebuild -version || true
+          xcrun -sdk iphoneos --show-sdk-path || true
+          file build/ios/magpie
 
       - name: Build host app and pack IPA
         run: bash ios/build-ipa.sh
@@ -83,13 +92,13 @@ jobs:
           {
             echo "### iOS IPA"
             echo
-            if [ -f build/ios/magpie ]; then
+            if [ -f build/ios/magpie-ios.ipa ]; then
               echo '```'
-              file build/ios/magpie
-              ls -lh build/ios/magpie build/ios/magpie-ios.ipa 2>/dev/null || true
+              ls -lh build/ios/magpie-ios.ipa
+              cat build/ios/ipa-info.txt 2>/dev/null || true
               echo '```'
             else
-              echo 'magpie 二进制没有产出，看上面的日志。'
+              echo 'IPA 没有产出，看上面的日志。'
             fi
           } >> "$GITHUB_STEP_SUMMARY"
 
@@ -99,7 +108,6 @@ jobs:
           name: magpie-ios-ipa
           path: |
             build/ios/magpie-ios.ipa
-            build/ios/*.log
-            build/ios/*.txt
+            build/ios/ipa-info.txt
           if-no-files-found: warn
           retention-days: 30

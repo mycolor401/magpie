@@ -20,7 +20,7 @@
 
 static NSString *const kMagpieHost = @"127.0.0.1";
 static NSString *const kMagpiePort = @"3430";
-// 固定下来，壳自己拼页面链接就不用去解析子进程的 stdout
+// 固定下来：壳自己拼页面链接，不用去解析子进程的 stdout
 static NSString *const kMagpieKey = @"magpie-ios";
 
 @interface MagpieAppDelegate : UIResponder <UIApplicationDelegate>
@@ -45,26 +45,32 @@ static NSString *const kMagpieKey = @"magpie-ios";
   WKWebViewConfiguration *cfg = [[WKWebViewConfiguration alloc] init];
   cfg.allowsInlineMediaPlayback = YES;
   self.webView = [[WKWebView alloc] initWithFrame:root.view.bounds configuration:cfg];
-  self.webView.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+  self.webView.autoresizingMask =
+      UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
   self.webView.hidden = YES;
   self.webView.backgroundColor = root.view.backgroundColor;
   self.webView.opaque = NO;
   [root.view addSubview:self.webView];
 
   self.statusLabel = [[UILabel alloc] initWithFrame:CGRectInset(root.view.bounds, 32, 32)];
-  self.statusLabel.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+  self.statusLabel.autoresizingMask =
+      UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
   self.statusLabel.numberOfLines = 0;
   self.statusLabel.textAlignment = NSTextAlignmentCenter;
   self.statusLabel.textColor = [UIColor colorWithWhite:0.85f alpha:1.0f];
-  self.statusLabel.font = [UIFont monospacedSystemFontOfSize:12 weight:UIFontWeightRegular];
+  self.statusLabel.font = [UIFont monospacedSystemFontOfSize:12
+                                                      weight:UIFontWeightRegular];
   self.statusLabel.text = @"magpie\n正在启动网关…";
   [root.view addSubview:self.statusLabel];
 
-  self.spinner = [[UIActivityIndicatorView alloc] initWithActivityIndicatorStyle:UIActivityIndicatorViewStyleMedium];
+  self.spinner = [[UIActivityIndicatorView alloc]
+      initWithActivityIndicatorStyle:UIActivityIndicatorViewStyleMedium];
   self.spinner.center = CGPointMake(root.view.bounds.size.width / 2.0f,
                                     root.view.bounds.size.height / 2.0f + 60.0f);
-  self.spinner.autoresizingMask = UIViewAutoresizingFlexibleTopMargin | UIViewAutoresizingFlexibleBottomMargin |
-                                  UIViewAutoresizingFlexibleLeftMargin | UIViewAutoresizingFlexibleRightMargin;
+  self.spinner.autoresizingMask = UIViewAutoresizingFlexibleTopMargin |
+                                  UIViewAutoresizingFlexibleBottomMargin |
+                                  UIViewAutoresizingFlexibleLeftMargin |
+                                  UIViewAutoresizingFlexibleRightMargin;
   self.spinner.color = [UIColor colorWithWhite:0.7f alpha:1.0f];
   [self.spinner startAnimating];
   [root.view addSubview:self.spinner];
@@ -82,10 +88,22 @@ static NSString *const kMagpieKey = @"magpie-ios";
 }
 
 - (void)applicationDidEnterBackground:(UIApplication *)application {
-  // 后台被系统回收后回来，子进程可能已经没了：重新拉起来
-  if (!self.ready || (self.childPid > 0 && waitpid(self.childPid, NULL, WNOHANG) == self.childPid)) {
-    self.childPid = 0;
+  // 回前台时会调 waitForServer，子进程没了就重新拉起来
+  if (self.childPid > 0) {
+    int status = 0;
+    if (waitpid(self.childPid, &status, WNOHANG) == self.childPid) {
+      self.childPid = 0;
+      self.ready = NO;
+    }
+  }
+}
+
+- (void)applicationWillEnterForeground:(UIApplication *)application {
+  if (self.childPid == 0) {
     self.ready = NO;
+    self.webView.hidden = YES;
+    self.statusLabel.hidden = NO;
+    [self.spinner startAnimating];
     [self startMagpie];
   }
 }
@@ -130,16 +148,17 @@ static NSString *const kMagpieKey = @"magpie-ios";
   env[@"NO_COLOR"] = @"1";
 
   NSMutableArray<NSString *> *pairs = [NSMutableArray arrayWithCapacity:env.count];
-  [env enumerateKeysAndObjectsUsingBlock:^(NSString *k, NSString *v, BOOL *stop) {
-    [pairs addObject:[NSString stringWithFormat:@"%@=%@", k, v]];
+  [env enumerateKeysAndObjectsUsingBlock:^(NSString *key, NSString *value, BOOL *stop) {
+    [pairs addObject:[NSString stringWithFormat:@"%@=%@", key, value]];
   }];
-  char **envp = calloc(pairs.count + 1, sizeof(char *));
+
+  char **envp = (char **)calloc(pairs.count + 1, sizeof(char *));
   for (NSUInteger i = 0; i < pairs.count; i++) {
     envp[i] = strdup(pairs[i].UTF8String);
   }
   envp[pairs.count] = NULL;
 
-  char *argv[] = {(char *)"magpie", (char *)"web",       (char *)"--addr",
+  char *argv[] = {(char *)"magpie",   (char *)"web",        (char *)"--addr",
                   (char *)"127.0.0.1:3430", (char *)"--no-open", NULL};
 
   pid_t pid = 0;
@@ -151,14 +170,16 @@ static NSString *const kMagpieKey = @"magpie-ios";
   free(envp);
 
   if (rc != 0) {
-    self.statusLabel.text = [NSString stringWithFormat:@"posix_spawn 失败：%d\n日志：%@", rc, logPath];
+    self.statusLabel.text =
+        [NSString stringWithFormat:@"posix_spawn 失败：%d\n日志：%@", rc, logPath];
     [self.spinner stopAnimating];
     return;
   }
 
   self.childPid = pid;
-  self.statusLabel.text = [NSString stringWithFormat:@"magpie 已启动（pid %d）\n正在等 127.0.0.1:%@ …",
-                                                     (int)pid, kMagpiePort];
+  self.statusLabel.text =
+      [NSString stringWithFormat:@"magpie 已启动（pid %d）\n正在等 127.0.0.1:%@ …", (int)pid,
+                                 kMagpiePort];
   [self waitForServer:0];
 }
 
@@ -169,13 +190,11 @@ static NSString *const kMagpieKey = @"magpie-ios";
     return;
   }
   if (self.childPid > 0) {
-    int st = 0;
-    pid_t r = waitpid(self.childPid, &st, WNOHANG);
-    if (r == self.childPid) {
+    int status = 0;
+    if (waitpid(self.childPid, &status, WNOHANG) == self.childPid) {
       self.childPid = 0;
-      self.statusLabel.text =
-          [NSString stringWithFormat:@"magpie 退出了（status %d）。\n日志：\n%@", st,
-                                     [self tailOfLog]];
+      self.statusLabel.text = [NSString
+          stringWithFormat:@"magpie 退出了（status %d）。\n日志：\n%@", status, [self tailOfLog]];
       [self.spinner stopAnimating];
       return;
     }
@@ -186,31 +205,32 @@ static NSString *const kMagpieKey = @"magpie-ios";
   req.timeoutInterval = 1.0;
   req.cachePolicy = NSURLRequestReloadIgnoringLocalCacheData;
 
-  __weak typeof(self) weakSelf = self;
-  [[NSURLSession.sharedSession dataTaskWithRequest:req
-                                completionHandler:^(NSData *data, NSURLResponse *resp, NSError *err) {
-                                  __strong typeof(weakSelf) self = weakSelf;
-                                  if (!self) {
-                                    return;
-                                  }
-                                  if (resp != nil) {
-                                    dispatch_async(dispatch_get_main_queue(), ^{ [self showWebUI]; });
-                                    return;
-                                  }
-                                  if (attempt >= 300) { // 约 2.5 分钟
-                                    dispatch_async(dispatch_get_main_queue(), ^{
-                                      [self.spinner stopAnimating];
-                                      self.statusLabel.text = [NSString
-                                          stringWithFormat:@"等不到页面：%@\n日志：\n%@",
-                                                           err.localizedDescription, [self tailOfLog]];
-                                    });
-                                    return;
-                                  }
-                                  dispatch_after(
-                                      dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)),
-                                      dispatch_get_main_queue(),
-                                      ^{ [self waitForServer:attempt + 1]; });
-                                }] resume];
+  __weak MagpieAppDelegate *weakSelf = self;
+  [[NSURLSession.sharedSession
+        dataTaskWithRequest:req
+          completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
+            MagpieAppDelegate *owner = weakSelf;
+            if (owner == nil) {
+              return;
+            }
+            if (response != nil) {
+              dispatch_async(dispatch_get_main_queue(), ^{ [owner showWebUI]; });
+              return;
+            }
+            if (attempt >= 300) { // 约 2.5 分钟
+              NSString *reason = error.localizedDescription ?: @"timeout";
+              dispatch_async(dispatch_get_main_queue(), ^{
+                [owner.spinner stopAnimating];
+                owner.statusLabel.text = [NSString
+                    stringWithFormat:@"等不到页面：%@\n日志：\n%@", reason, [owner tailOfLog]];
+              });
+              return;
+            }
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)),
+                           dispatch_get_main_queue(), ^{
+                             [owner waitForServer:attempt + 1];
+                           });
+          }] resume];
 }
 
 - (void)showWebUI {
@@ -222,15 +242,16 @@ static NSString *const kMagpieKey = @"magpie-ios";
   self.statusLabel.hidden = YES;
   self.webView.hidden = NO;
 
-  NSString *url = [NSString stringWithFormat:@"http://%@:%@/?k=%@", kMagpieHost, kMagpiePort,
-                                             kMagpieKey];
+  NSString *url =
+      [NSString stringWithFormat:@"http://%@:%@/?k=%@", kMagpieHost, kMagpiePort, kMagpieKey];
   [self.webView loadRequest:[NSURLRequest requestWithURL:[NSURL URLWithString:url]]];
 }
 
 - (NSString *)tailOfLog {
   NSString *support = [NSSearchPathForDirectoriesInDomains(NSApplicationSupportDirectory,
                                                            NSUserDomainMask, YES) firstObject];
-  NSString *log = [NSString stringWithContentsOfFile:[support stringByAppendingPathComponent:@"magpie.log"]
+  NSString *path = [support stringByAppendingPathComponent:@"magpie.log"];
+  NSString *log = [NSString stringWithContentsOfFile:path
                                             encoding:NSUTF8StringEncoding
                                                error:NULL];
   if (log.length == 0) {
@@ -238,8 +259,8 @@ static NSString *const kMagpieKey = @"magpie-ios";
   }
   NSArray<NSString *> *lines = [log componentsSeparatedByString:@"\n"];
   NSUInteger from = lines.count > 12 ? lines.count - 12 : 0;
-  return [[lines subarrayWithRange:NSMakeRange(from, lines.count - from)]
-      componentsJoinedByString:@"\n"];
+  NSArray<NSString *> *tail = [lines subarrayWithRange:NSMakeRange(from, lines.count - from)];
+  return [tail componentsJoinedByString:@"\n"];
 }
 
 #pragma mark - keep alive
@@ -259,15 +280,16 @@ static NSString *const kMagpieKey = @"magpie-ios";
   const uint16_t align = channels * bits / 8;
 
   NSMutableData *wav = [NSMutableData data];
-  uint32_t u32;
-  uint16_t u16;
+  uint32_t u32 = 0;
+  uint16_t u16 = 0;
+
   [wav appendBytes:"RIFF" length:4];
   u32 = 36 + dataLen;
   [wav appendBytes:&u32 length:4];
   [wav appendBytes:"WAVEfmt " length:8];
   u32 = 16;
   [wav appendBytes:&u32 length:4];
-  u16 = 1;
+  u16 = 1; // PCM
   [wav appendBytes:&u16 length:2];
   [wav appendBytes:&channels length:2];
   [wav appendBytes:&rate length:4];
@@ -276,6 +298,7 @@ static NSString *const kMagpieKey = @"magpie-ios";
   [wav appendBytes:&bits length:2];
   [wav appendBytes:"data" length:4];
   [wav appendBytes:&dataLen length:4];
+
   unsigned char silence = 128; // 8-bit 无符号的静音是 0x80
   for (uint32_t i = 0; i < dataLen; i++) {
     [wav appendBytes:&silence length:1];

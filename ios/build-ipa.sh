@@ -9,12 +9,15 @@ cd "$ROOT"
 BIN="build/ios/magpie"
 PAYLOAD="build/ios/Payload"
 APP="$PAYLOAD/magpie.app"
-SDK="$(xcrun -sdk iphoneos --show-sdk-path)"
 
 if [ ! -f "$BIN" ]; then
-  echo "没有 $BIN，先编 magpie" >&2
+  echo "没有 $BIN（上游 job 的 artifact 没到这个路径）" >&2
+  ls -la build/ios 2>/dev/null || true
   exit 1
 fi
+
+SDK="$(xcrun -sdk iphoneos --show-sdk-path)"
+echo "iphoneos SDK: $SDK"
 
 rm -rf "$PAYLOAD" "build/ios/magpiehost"
 mkdir -p "$APP"
@@ -23,15 +26,14 @@ echo "→ 编译宿主壳（iphoneos, arm64）"
 xcrun -sdk iphoneos clang \
   -arch arm64 \
   -target arm64-apple-ios15.0 \
-  -miphoneos-version-min=15.0 \
   -isysroot "$SDK" \
   -fobjc-arc -O2 -Wall \
   -framework UIKit -framework WebKit -framework AVFoundation \
   -o "build/ios/magpiehost" \
   ios/host/main.m
 
-file build/ios/magpiehost
-ls -lh build/ios/magpiehost
+file build/ios/magpiehost || true
+ls -lh build/ios/magpiehost || true
 
 cp build/ios/magpiehost "$APP/MagpieHost"
 cp ios/host/Info.plist "$APP/Info.plist"
@@ -41,36 +43,38 @@ if [ -f THIRD_PARTY_NOTICES ]; then
 fi
 chmod 755 "$APP/MagpieHost" "$APP/magpie"
 
-# 图标（有就用项目里的 ICON，没有也能装，只是白图标）
+# 图标（有就用项目里的，没有也能装，只是白图标；失败不影响出包）
 ICON=""
 for cand in site/public/img/icon-1024.png site/public/img/icon-256.png internal/gui/icon-1024.png; do
   if [ -f "$cand" ]; then ICON="$cand"; break; fi
 done
 if [ -n "$ICON" ]; then
   echo "→ 图标来自 $ICON"
-  /usr/bin/sips -z 120 120 "$ICON" --out "$APP/AppIcon60x60@2x.png" >/dev/null
-  /usr/bin/sips -z 180 180 "$ICON" --out "$APP/AppIcon60x60@3x.png" >/dev/null
-  /usr/bin/sips -z 1024 1024 "$ICON" --out "$APP/AppIcon1024.png" >/dev/null
-  /usr/libexec/PlistBuddy -c "Add :CFBundleIcons dict" "$APP/Info.plist" 2>/dev/null || true
-  /usr/libexec/PlistBuddy -c "Add :CFBundleIcons:CFBundlePrimaryIcon dict" "$APP/Info.plist" 2>/dev/null || true
-  /usr/libexec/PlistBuddy -c "Add :CFBundleIcons:CFBundlePrimaryIcon:CFBundleIconFiles array" "$APP/Info.plist" 2>/dev/null || true
-  /usr/libexec/PlistBuddy -c "Add :CFBundleIcons:CFBundlePrimaryIcon:CFBundleIconFiles:0 string AppIcon60x60" "$APP/Info.plist" 2>/dev/null || true
+  /usr/bin/sips -z 120 120 "$ICON" --out "$APP/AppIcon60x60@2x.png" >/dev/null || true
+  /usr/bin/sips -z 180 180 "$ICON" --out "$APP/AppIcon60x60@3x.png" >/dev/null || true
+  /usr/bin/sips -z 1024 1024 "$ICON" --out "$APP/AppIcon1024.png" >/dev/null || true
+  /usr/libexec/PlistBuddy -c "Add :CFBundleIcons dict" "$APP/Info.plist" >/dev/null 2>&1 || true
+  /usr/libexec/PlistBuddy -c "Add :CFBundleIcons:CFBundlePrimaryIcon dict" "$APP/Info.plist" >/dev/null 2>&1 || true
+  /usr/libexec/PlistBuddy -c "Add :CFBundleIcons:CFBundlePrimaryIcon:CFBundleIconFiles array" "$APP/Info.plist" >/dev/null 2>&1 || true
+  /usr/libexec/PlistBuddy -c "Add :CFBundleIcons:CFBundlePrimaryIcon:CFBundleIconFiles:0 string AppIcon60x60" "$APP/Info.plist" >/dev/null 2>&1 || true
 fi
 
 # 先给个 ad-hoc 签名，TrollStore 装的时候会再 ldid 重签一遍
-codesign --force --sign - "$APP/magpie" || true
-codesign --force --sign - "$APP/MagpieHost" || true
-codesign --force --sign - "$APP" || true
+codesign --force --sign - "$APP/magpie" >/dev/null 2>&1 || true
+codesign --force --sign - "$APP/MagpieHost" >/dev/null 2>&1 || true
+codesign --force --sign - "$APP" >/dev/null 2>&1 || true
 
-# 记录一下产物信息，方便对日志
+# 产物信息，方便对着日志看
 {
   echo "host:   $(file -b "$APP/MagpieHost")"
   echo "magpie: $(file -b "$APP/magpie")"
   echo "size:   $(du -sh "$APP" | cut -f1)"
-  otool -l "$APP/magpie" | grep -A4 LC_BUILD_VERSION | head -20 || true
 } | tee build/ios/ipa-info.txt
 
 echo "→ 打包 IPA"
 rm -f build/ios/magpie-ios.ipa
-(cd "$PAYLOAD" && zip -qry "$ROOT/build/ios/magpie-ios.ipa" magpie.app)
+(
+  cd "$PAYLOAD"
+  zip -qry "$ROOT/build/ios/magpie-ios.ipa" magpie.app
+)
 ls -lh build/ios/magpie-ios.ipa

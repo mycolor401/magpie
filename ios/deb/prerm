@@ -1,0 +1,10 @@
+#!/bin/sh
+# dpkg 卸载前：停掉后端 daemon，别留一个指向已删二进制的服务。
+set +e
+launchctl bootout system/ai.usemagpie.gateway 2>/dev/null
+JB=""
+for cand in /var/containers/Bundle/Application/.jbroot-*; do
+  [ -d "$cand" ] && JB="$cand" && break
+done
+[ -n "$JB" ] && rm -f "$JB/Library/LaunchDaemons/ai.usemagpie.gateway.plist"
+exit 0

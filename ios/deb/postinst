@@ -1,66 +1,116 @@
 #!/bin/sh
-# dpkg 安装后：给 app 内两个二进制签上 no-sandbox / platform-application，
-# 再让 SpringBoard 重新注册。idid 签是必须的：没有 no-sandbox 时，app 里的
-# posix_spawn 会被拒（界面报「posix_spawn 失败：1」）。
+# dpkg 安装后：签 app 和两个二进制、生成 launchd daemon（后端 + bun）、拉起 daemon、注册 app。
+#
+# 关键点：
+#  - roothide 的 launchctl 会给 plist 里绝对路径加 jbroot 前缀，所以 ProgramArguments
+#    写 /usr/bin/magpie 就是 $JB/usr/bin/magpie。
+#  - MAGPIE_BUN 是环境变量的值，不会被重写，必须写真实 jbroot 路径，
+#    让 magpie 用我们改造过的 bun（带 shim），而不是自己去下 macOS 版。
 set +e
 
-APP=""
-for cand in /Applications/magpie.app /var/jb/Applications/magpie.app; do
-  if [ -d "$cand" ]; then APP="$cand"; break; fi
+JB=""
+for cand in /var/containers/Bundle/Application/.jbroot-*; do
+  [ -d "$cand" ] && JB="$cand" && break
 done
+[ -z "$JB" ] && JB="/var/jb"
 
-if [ -z "$APP" ]; then
-  echo "postinst: 找不到 magpie.app，跳过签名"
-  exit 0
-fi
-echo "postinst: app = $APP"
+echo "postinst: jbroot = $JB"
 
-LDID="/var/jb/usr/bin/ldid"
-[ -x "$LDID" ] || LDID="$(command -v ldid 2>/dev/null)"
+LDID=/var/jb/usr/bin/ldid
+[ -x "$LDID" ] || LDID=$(command -v ldid)
 
-ENTS="/tmp/magpie.ents.plist"
+ENTS=/tmp/magpie.ents.plist
 cat > "$ENTS" <<'EOF'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-	<key>application-identifier</key>
-	<string>TROLLTROLL.*</string>
-	<key>com.apple.developer.team-identifier</key>
-	<string>TROLLTROLL</string>
-	<key>com.apple.private.security.container-required</key>
-	<string>ai.usemagpie.ios</string>
-	<key>com.apple.private.security.no-sandbox</key>
-	<true/>
-	<key>com.apple.private.security.storage.AppDataContainers</key>
-	<true/>
-	<key>platform-application</key>
-	<true/>
-	<key>get-task-allow</key>
-	<true/>
-	<key>keychain-access-groups</key>
-	<array>
-		<string>TROLLTROLL.*</string>
-		<string>com.apple.token</string>
-	</array>
+	<key>platform-application</key><true/>
+	<key>com.apple.private.security.no-sandbox</key><true/>
+	<key>com.apple.private.security.storage.AppDataContainers</key><true/>
+	<key>get-task-allow</key><true/>
+	<key>com.apple.security.cs.allow-jit</key><true/>
+	<key>com.apple.security.cs.allow-unsigned-executable-memory</key><true/>
+	<key>dynamic-codesigning</key><true/>
+	<key>com.apple.security.network.server</key><true/>
+	<key>com.apple.security.network.client</key><true/>
 </dict>
 </plist>
 EOF
 
-if [ -x "$LDID" ]; then
-  "$LDID" -S"$ENTS" "$APP/MagpieHost"
-  "$LDID" -S"$ENTS" "$APP/magpie"
-  chmod 755 "$APP/MagpieHost" "$APP/magpie"
-else
-  echo "postinst: 没找到 ldid，app 可能起不来"
-fi
-rm -f "$ENTS"
-
-chown -R root:wheel "$APP" 2>/dev/null
-
-for u in /var/jb/usr/bin/uicache /usr/bin/uicache; do
-  if [ -x "$u" ]; then "$u" -p "$APP" >/dev/null 2>&1 && break; fi
+APP=""
+for cand in /Applications/magpie.app "$JB/Applications/magpie.app"; do
+  [ -d "$cand" ] && APP="$cand" && break
 done
 
+if [ -n "$APP" ] && [ -x "$LDID" ]; then
+  echo "postinst: 签名 app = $APP"
+  "$LDID" -S"$ENTS" "$APP/MagpieHost"
+  chmod 755 "$APP/MagpieHost"
+  chown -R root:wheel "$APP" 2>/dev/null
+fi
+
+for bin in "$JB/usr/bin/magpie" "$JB/usr/bin/magpie-bun" "$JB/usr/bin/bunshim.dylib"; do
+  if [ -f "$bin" ] && [ -x "$LDID" ]; then
+    echo "postinst: 签名 $bin"
+    "$LDID" -S"$ENTS" "$bin"
+    chmod 755 "$bin"
+  fi
+done
+
+# --- launchd daemon（后端 + bun）---
+PLIST_DIR="$JB/Library/LaunchDaemons"
+PLIST="$PLIST_DIR/ai.usemagpie.gateway.plist"
+mkdir -p "$PLIST_DIR" /var/mobile/Documents
+
+cat > "$PLIST" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>Label</key><string>ai.usemagpie.gateway</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/usr/bin/magpie</string>
+		<string>web</string>
+		<string>--addr</string>
+		<string>127.0.0.1:3430</string>
+		<string>--no-open</string>
+	</array>
+	<key>EnvironmentVariables</key>
+	<dict>
+		<key>HOME</key><string>/var/mobile</string>
+		<key>MAGPIE_WEB_KEY</key><string>magpie-ios-gateway</string>
+		<key>MAGPIE_BUN</key><string>$JB/usr/bin/magpie-bun</string>
+		<key>PATH</key><string>/usr/bin:/bin:/usr/sbin:/sbin</string>
+		<key>NO_COLOR</key><string>1</string>
+		<key>TMPDIR</key><string>/tmp</string>
+	</dict>
+	<key>UserName</key><string>mobile</string>
+	<key>GroupName</key><string>mobile</string>
+	<key>RunAtLoad</key><true/>
+	<key>KeepAlive</key><true/>
+	<key>ThrottleInterval</key><integer>15</integer>
+	<key>StandardOutPath</key><string>/var/mobile/Documents/magpie.log</string>
+	<key>StandardErrorPath</key><string>/var/mobile/Documents/magpie.log</string>
+</dict>
+</plist>
+EOF
+chmod 644 "$PLIST"
+chown root:wheel "$PLIST" 2>/dev/null
+
+echo "postinst: 拉起 daemon"
+launchctl bootout system/ai.usemagpie.gateway 2>/dev/null
+sleep 1
+launchctl bootstrap system "$PLIST" 2>&1 | head -3
+
+# --- 注册 app，刷图标缓存 ---
+if [ -n "$APP" ]; then
+  for u in /var/jb/usr/bin/uicache /usr/bin/uicache; do
+    [ -x "$u" ] && "$u" -p "$APP" >/dev/null 2>&1 && break
+  done
+fi
+
+rm -f "$ENTS"
 echo "postinst: done"
 exit 0

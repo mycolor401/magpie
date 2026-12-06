@@ -3,15 +3,16 @@ name: iOS IPA
 # 把 magpie 打成 iOS 能跑的东西：核心是 nogui 构建（和 Termux 那条路一样，
 # 纯 Go、不链 Wails/GTK），由内置的 web UI 提供界面。
 #
-# 两条路都试过了，记录在这里：
-#  1. GOOS=darwin 纯 Go 二进制：编得出来，但 Mach-O 的 LC_BUILD_VERSION 平台是
-#     macOS(1)，iOS 内核在 exec 时直接 Killed: 9，ldid 签名也救不了。
-#  2. GOOS=ios（强制 cgo）：编译失败，internal/dirent/watch_darwin.go 用了
-#     FSEvents（iOS 没有），coreml 还有 availability 问题。
-#
-# 所以用第三条：ubuntu 上照旧交叉编译 darwin/arm64（纯 Go，不碰 cgo），
-# 再到 macOS 上用 vtool 把 LC_BUILD_VERSION 改成 ios 15.0 —— 只改平台标识，
-# 不动任何代码。
+# 踩过的坑（都记在这里，别再重复）：
+#  1. GOOS=darwin 纯 Go 二进制：编得出来，但 LC_BUILD_VERSION 平台是 macOS(1)，
+#     设备上 exec 直接 Killed: 9。
+#  2. GOOS=ios（强制 cgo）：编译失败，internal/dirent/watch_darwin.go 用 FSEvents，
+#     iOS SDK 里没有。
+#  3. 改走“darwin 二进制 + vtool 改平台”后能过平台检查，但新报：
+#     dyld: Library not loaded ...CoreFoundation.framework/Versions/A/CoreFoundation
+#     —— Go 在 darwin 上写的是 macOS 风格的 dylib 路径，iOS 没有 Versions/A 这一层。
+#     用 install_name_tool 把 /Versions/X/ 去掉就好了（已验证只有 CoreFoundation
+#     和 Security 两个）。
 
 on:
   workflow_dispatch:
@@ -85,8 +86,33 @@ jobs:
             xcrun vtool -set-build-version ios 15.0 15.0 \
               -output build/ios/magpie build/ios/magpie-darwin
           fi
-          file build/ios/magpie
           ls -lh build/ios/magpie
+
+      - name: Fix dylib paths for iOS
+        run: |
+          set -o pipefail
+          echo "--- before ---"
+          otool -L build/ios/magpie || true
+          changed=0
+          for lib in $(otool -L build/ios/magpie | tail -n +2 | awk '{print $1}'); do
+            case "$lib" in
+              */Versions/*/*)
+                new=$(printf '%s' "$lib" | sed -E 's#/Versions/[A-Za-z]+/#/#')
+                echo "change: $lib -> $new"
+                xcrun install_name_tool -change "$lib" "$new" build/ios/magpie || echo "::error::install_name_tool 失败: $lib"
+                changed=$((changed+1))
+                ;;
+              /usr/lib/*|@*)
+                ;;
+              *)
+                echo "::warning::未处理的依赖路径: $lib"
+                ;;
+            esac
+          done
+          echo "changed $changed dylib path(s)"
+          echo "--- after ---"
+          otool -L build/ios/magpie || true
+          file build/ios/magpie
 
       - name: Check Mach-O platform
         run: |
@@ -94,24 +120,22 @@ jobs:
           import struct, sys
           path = sys.argv[1]
           data = open(path, 'rb').read(1 << 20)
-          magic = struct.unpack_from('<I', data, 0)[0]
-          print('magic=0x%08x' % magic)
           ncmds = struct.unpack_from('<I', data, 16)[0]
           off = 32
           names = {1: 'macOS', 2: 'iOS', 6: 'MacCatalyst', 7: 'iOSSimulator'}
-          found = False
+          seen = False
           for _ in range(ncmds):
               cmd, size = struct.unpack_from('<II', data, off)
-              if cmd == 0x32:  # LC_BUILD_VERSION
+              if cmd == 0x32:
                   plat, minos = struct.unpack_from('<II', data, off + 8)
                   print('LC_BUILD_VERSION platform=%d (%s) minos=%d.%d.%d'
                         % (plat, names.get(plat, '?'), minos >> 16, (minos >> 8) & 0xff, minos & 0xff))
-                  found = True
+                  seen = True
                   if plat != 2:
-                      sys.exit('platform is not iOS — 设备上 exec 会被 Killed: 9')
+                      sys.exit('platform is not iOS')
               off += size
-          if not found:
-              sys.exit('no LC_BUILD_VERSION — vtool 没生效')
+          if not seen:
+              sys.exit('no LC_BUILD_VERSION')
           PY
 
       - name: Build host app and pack IPA
@@ -143,13 +167,12 @@ jobs:
           tag_name: ios-ipa
           name: magpie iOS 产物 (latest)
           body: |
-            自动构建的 magpie iOS 产物（platform=iOS 的 Mach-O）。
+            自动构建的 magpie iOS 产物（platform=iOS，dylib 路径已改成 iOS 的）。
 
             - `magpie-ios.ipa`：magpie + WKWebView 壳，TrollStore 安装
             - `magpie-ios-arm64`：裸二进制（86 MB），越狱侧用：
-              `/var/mobile/bin/magpie` + `ldid -S` + launchd
-            - `magpie-ios-arm64.gz`：同一个二进制的 gzip（约 39 MB），手机下载省一半流量，
-              下完 `gunzip` 即可
+              `/var/mobile/bin/magpie` → `ldid -S<ents>` 签名 → launchd
+            - `magpie-ios-arm64.gz`：同一个二进制的 gzip（约 39 MB），手机省一半流量
             - 页面：`http://127.0.0.1:3430/?k=magpie-ios`，网关 `127.0.0.1:3425`
           files: |
             build/ios/magpie-ios.ipa
@@ -168,7 +191,7 @@ jobs:
             if [ -f build/ios/magpie-ios.ipa ]; then
               echo '```'
               ls -lh build/ios/magpie-ios.ipa build/ios/magpie-ios-arm64.gz 2>/dev/null || true
-              cat build/ios/ipa-info.txt 2>/dev/null || true
+              otool -L build/ios/magpie 2>/dev/null | head -8 || true
               echo '```'
               echo 'IPA: https://github.com/mycolor401/magpie/releases/download/ios-ipa/magpie-ios.ipa'
               echo 'gz:  https://github.com/mycolor401/magpie/releases/download/ios-ipa/magpie-ios-arm64.gz'

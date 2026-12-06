@@ -1,7 +1,5 @@
 name: iOS app (deb)
 
-# 产物：一个 deb，Sileo 装完即用（daemon 后端 + 前端 app + 改好的 bun）。
-
 on:
   workflow_dispatch:
   push:
@@ -30,7 +28,7 @@ jobs:
           cache: true
       - name: Pack embedded UI assets
         run: go run ./build/assetpack internal/gui/assets internal/gui/assets.zip
-      - name: Build gateway (darwin/arm64 -> iOS)
+      - name: Build gateway
         run: |
           set -o pipefail
           mkdir -p build/app
@@ -110,12 +108,27 @@ jobs:
       - name: Make shim a hard dependency
         run: |
           set -o pipefail
-          python3 ios/bun-shim/add_dylib.py build/bun/bun "@loader_path/bunshim.dylib"
+          python3 ios/bun-shim/add_dylib.py build/bun/bun "@loader_path/bunshim.dylib" 2>&1 | tee /tmp/add_dylib.log
           otool -L build/bun/bun
-      - name: Retarget the JIT symbol import to the shim
+      - name: Retarget JIT symbol imports to shim
         run: |
           set -o pipefail
-          python3 ios/bun-shim/retarget_import.py build/bun/bun "bunshim.dylib"
+          # 注意：第二个参数必须是 shim 的路径（脚本要读它的导出符号表）
+          python3 ios/bun-shim/retarget_import.py build/bun/bun build/bun/bunshim.dylib \
+            2>&1 | tee /tmp/retarget.log
+      - name: Log to summary
+        if: always()
+        run: |
+          {
+            echo '### add_dylib'
+            echo '```'
+            cat /tmp/add_dylib.log 2>/dev/null || echo missing
+            echo '```'
+            echo '### retarget'
+            echo '```'
+            cat /tmp/retarget.log 2>/dev/null || echo missing
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v4
         with:
           name: bun-for-ios
@@ -180,7 +193,6 @@ jobs:
             curl -sS -o /dev/null -X DELETE \
               -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
               "https://api.github.com/repos/$REPO/releases/assets/$id"
-            echo "removed $name"
           done
       - name: Publish deb
         if: success()
@@ -188,7 +200,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh release upload ios-ipa dist/magpie-ios.deb --clobber
-          gh release view ios-ipa --json assets -q '.assets[].name'
+          gh release view ios-ipa --json assets -q '.assets[] | "\(.name) \(.size) \(.updatedAt)"'
       - uses: actions/upload-artifact@v4
         if: always()
         with:

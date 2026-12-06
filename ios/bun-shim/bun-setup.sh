@@ -10,7 +10,7 @@ ENTS=/tmp/bun.ents
 LDID=/var/jb/usr/bin/ldid
 [ -x "$LDID" ] || LDID=$(command -v ldid)
 
-if [ ! -f "$WORK/bun-ios-arm64.gz" ]; then
+if [ ! -f "$WORK/bun-ios-arm64.gz" ] && [ ! -x "$BIN/bun" ]; then
   echo "先把 bun-ios-arm64.gz 下到 $WORK"
   exit 1
 fi
@@ -43,10 +43,18 @@ echo "签名 bun ..."
 
 if [ -f "$WORK/bunshim.dylib" ]; then
   cp "$WORK/bunshim.dylib" "$BIN/bunshim.dylib"
+  chmod 755 "$BIN/bunshim.dylib"
   "$LDID" -S"$ENTS" "$BIN/bunshim.dylib"
   echo "签名 bunshim.dylib ..."
 fi
 
 echo
-echo "测试（带 shim）："
-DYLD_INSERT_LIBRARIES="$BIN/bunshim.dylib" "$BIN/bun" --version 2>&1 | head -10
+echo "=== 1) 带上 shim（flat namespace）==="
+DYLD_FORCE_FLAT_NAMESPACE=1 \
+  DYLD_INSERT_LIBRARIES="$BIN/bunshim.dylib" \
+  "$BIN/bun" --version 2>&1 | head -10 || true
+
+echo
+echo "=== 2) 如果上面还有缺符号，把完整报错发我 ==="
+echo "成功的话直接跑："
+echo "  DYLD_FORCE_FLAT_NAMESPACE=1 DYLD_INSERT_LIBRARIES=$BIN/bunshim.dylib $BIN/bun --version"

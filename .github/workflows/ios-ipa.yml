@@ -9,8 +9,8 @@ name: iOS IPA
 #   ipa    — macOS 上编 ObjC 壳，拼 Payload/magpie.app 出 IPA
 # macos-14（arm64）在这个仓库上不受支持（runner 配置被拒），改用 macos-latest。
 #
-# 壳编译失败时，clang 的报错行会用 ::error:: 输出成 annotation，
-# 在运行页面的 Annotations 区就能看到（不需要登录）。
+# 出包后发到固定 tag 的 Release（ios-ipa）：Release 资产匿名可下载，
+# 不需要登录 GitHub，手机上直接用 Safari 下就行。
 
 on:
   workflow_dispatch:
@@ -21,7 +21,7 @@ on:
       - ".github/workflows/ios-ipa.yml"
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   binary:
@@ -99,6 +99,25 @@ jobs:
           fi
           cat build/ios/ipa-build.log
 
+      - name: Publish IPA to release
+        if: success()
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ios-ipa
+          name: magpie iOS IPA (latest)
+          body: |
+            自动构建的 magpie iOS IPA。
+
+            - 内容：`nogui` 构建的 magpie（darwin/arm64，纯 Go）+ WKWebView 壳
+            - 安装：TrollStore 打开 `magpie-ios.ipa`（未签名，TrollStore 会 ldid 重签）
+            - 页面：`http://127.0.0.1:3430/?k=magpie-ios`，网关 `127.0.0.1:3425`
+            - 构建：`.github/workflows/ios-ipa.yml`
+          files: |
+            build/ios/magpie-ios.ipa
+            build/ios/ipa-info.txt
+          draft: false
+          prerelease: false
+
       - name: Result
         if: always()
         run: |
@@ -110,6 +129,7 @@ jobs:
               ls -lh build/ios/magpie-ios.ipa
               cat build/ios/ipa-info.txt 2>/dev/null || true
               echo '```'
+              echo '下载：https://github.com/mycolor401/magpie/releases/download/ios-ipa/magpie-ios.ipa'
             else
               echo 'IPA 没有产出。'
             fi

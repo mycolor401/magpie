@@ -13,7 +13,7 @@ name: iOS app (deb)
 #         sips 生成图标
 #   deb — ubuntu 上用 dpkg-deb 组装，Architecture 必须写 iphoneos-arm64e
 #         （这台设备 dpkg 系统架构是 arm64e），发到固定 tag 的 Release，
-#         并清掉 IPA 时代的旧资产
+#         并用 REST API 清掉 IPA 时代的旧资产
 
 on:
   workflow_dispatch:
@@ -28,6 +28,7 @@ permissions:
 
 env:
   VERSION: 1.0-${{ github.run_number }}
+  STALE_ASSETS: "magpie-ios.ipa magpie-ios-arm64 magpie-ios-arm64.gz magpie-darwin-arm64 ipa-info.txt"
 
 jobs:
   app:
@@ -173,20 +174,35 @@ jobs:
           dpkg-deb -Zxz --root-owner-group -b build/deb dist/magpie-ios.deb
           echo "--- info ---"
           dpkg-deb -I dist/magpie-ios.deb | head -15
-          echo "--- contents ---"
-          dpkg-deb -c dist/magpie-ios.deb | awk '{print $1, $3, $6}'
           ls -lh dist/magpie-ios.deb
 
-      - name: Drop stale IPA-era assets
+      - name: Drop stale IPA-era assets (REST API)
         if: success()
         env:
           GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
         run: |
-          for a in magpie-ios.ipa magpie-ios-arm64 magpie-ios-arm64.gz magpie-darwin-arm64 ipa-info.txt; do
-            if gh release delete-asset ios-ipa "$a" -y 2>/dev/null; then
-              echo "removed: $a"
-            else
-              echo "skip: $a"
+          set -o pipefail
+          api="https://api.github.com/repos/$REPO/releases/tags/ios-ipa"
+          json=$(curl -sS -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" "$api")
+          echo "$json" | python3 -c "import sys,json; d=json.load(sys.stdin); print('release assets:', [a['name'] for a in d.get('assets',[])])" || echo "::error::拿不到 release 信息"
+          for name in $STALE_ASSETS; do
+            id=$(echo "$json" | python3 -c "
+          import sys, json
+          name = '$name'
+          d = json.load(sys.stdin)
+          print(next((a['id'] for a in d.get('assets', []) if a['name'] == name), ''))
+          " 2>/dev/null)
+            if [ -z "$id" ]; then
+              echo "skip: $name （不存在）"
+              continue
+            fi
+            code=$(curl -sS -o /dev/null -w "%{http_code}" -X DELETE \
+              -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
+              "https://api.github.com/repos/$REPO/releases/assets/$id")
+            echo "delete $name (id=$id) -> HTTP $code"
+            if [ "$code" != "204" ]; then
+              echo "::warning::$name 删除失败 HTTP $code"
             fi
           done
 

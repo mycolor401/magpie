@@ -10,7 +10,7 @@ name: iOS IPA
 # macos-14（arm64）在这个仓库上不受支持（runner 配置被拒），改用 macos-latest。
 #
 # 出包后发到固定 tag 的 Release（ios-ipa）：Release 资产匿名可下载，
-# 不需要登录 GitHub，手机上直接用 Safari 下就行。
+# 不需要登录 GitHub。里面同时带裸二进制 magpie-darwin-arm64（越狱侧启动器用）。
 
 on:
   workflow_dispatch:
@@ -55,8 +55,9 @@ jobs:
             go build -tags "nogui packedassets grpcnotrace" -trimpath \
               -ldflags="-s -w -X main.version=ios-ipa" \
               -o build/ios/magpie .
+          cp build/ios/magpie build/ios/magpie-darwin-arm64
           file build/ios/magpie
-          ls -lh build/ios/magpie
+          ls -lh build/ios/magpie build/ios/magpie-darwin-arm64
 
       - uses: actions/upload-artifact@v4
         with:
@@ -91,7 +92,7 @@ jobs:
           bash ios/build-ipa.sh > build/ios/ipa-build.log 2>&1 || rc=$?
           if [ "$rc" -ne 0 ]; then
             echo "::error::build-ipa.sh exit=$rc"
-            grep -n -iE "error|fatal|undefined|cannot|no such|not found" build/ios/ipa-build.log \
+            grep -n -iE "error|fatal|undefined|cannot|no such|not found|301" build/ios/ipa-build.log \
               | head -n 5 | while IFS= read -r line; do echo "::error::$line"; done
             tail -n 6 build/ios/ipa-build.log \
               | while IFS= read -r line; do echo "::error::tail $line"; done
@@ -99,21 +100,30 @@ jobs:
           fi
           cat build/ios/ipa-build.log
 
-      - name: Publish IPA to release
+      - name: Stage release assets
+        if: success()
+        run: |
+          cp build/ios/magpie build/ios/magpie-darwin-arm64
+          ls -lh build/ios/magpie-ios.ipa build/ios/magpie-darwin-arm64
+
+      - name: Publish to release
         if: success()
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ios-ipa
           name: magpie iOS IPA (latest)
           body: |
-            自动构建的 magpie iOS IPA。
+            自动构建的 magpie iOS 产物。
 
-            - 内容：`nogui` 构建的 magpie（darwin/arm64，纯 Go）+ WKWebView 壳
-            - 安装：TrollStore 打开 `magpie-ios.ipa`（未签名，TrollStore 会 ldid 重签）
+            - `magpie-ios.ipa`：nogui 构建的 magpie + WKWebView 壳，用 TrollStore 安装
+              （未签名，TrollStore 会 ldid 重签 app 内两个 Mach-O；IPA 结构为 Payload/magpie.app）
+            - `magpie-darwin-arm64`：裸二进制，越狱侧常驻（launchd daemon）用，
+              也可直接放到 /var/mobile/bin/magpie
             - 页面：`http://127.0.0.1:3430/?k=magpie-ios`，网关 `127.0.0.1:3425`
             - 构建：`.github/workflows/ios-ipa.yml`
           files: |
             build/ios/magpie-ios.ipa
+            build/ios/magpie-darwin-arm64
             build/ios/ipa-info.txt
           draft: false
           prerelease: false
@@ -130,6 +140,7 @@ jobs:
               cat build/ios/ipa-info.txt 2>/dev/null || true
               echo '```'
               echo '下载：https://github.com/mycolor401/magpie/releases/download/ios-ipa/magpie-ios.ipa'
+              echo '二进制：https://github.com/mycolor401/magpie/releases/download/ios-ipa/magpie-darwin-arm64'
             else
               echo 'IPA 没有产出。'
             fi
@@ -141,7 +152,6 @@ jobs:
           name: magpie-ios-ipa
           path: |
             build/ios/magpie-ios.ipa
-            build/ios/ipa-info.txt
             build/ios/ipa-build.log
           if-no-files-found: warn
           retention-days: 30

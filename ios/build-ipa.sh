@@ -1,6 +1,10 @@
 #!/usr/bin/env bash
 # 交叉编译 iOS 宿主壳，组装 Payload/magpie.app，打成不签名的 IPA。
 # 签名交给 TrollStore（安装时会 ldid 重签 app 内所有 Mach-O）。
+#
+# 注意：IPA 必须是 Payload/xxx.app 这个结构、Payload 在 zip 根目录。
+# 上一版在 Payload 目录内部 zip magpie.app，zip 根变成了 magpie.app，
+# TrollStore 报「解析错误 301 Unable to locate app bundle」。
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -82,10 +86,18 @@ codesign --force --sign - "$APP" >/dev/null 2>&1 || true
   otool -l "$APP/magpie" | grep -A4 LC_BUILD_VERSION | head -20 || true
 } | tee build/ios/ipa-info.txt
 
-echo "→ 打包 IPA"
+echo "→ 打包 IPA（zip 根必须是 Payload/）"
 rm -f build/ios/magpie-ios.ipa
 (
-  cd "$PAYLOAD"
-  zip -qry "$ROOT/build/ios/magpie-ios.ipa" magpie.app
+  cd "$ROOT/build/ios"
+  zip -qry magpie-ios.ipa Payload
 )
+
+# 自检：zip 里第一条必须是 Payload/magpie.app/
+echo "→ 校验 IPA 结构"
+unzip -l build/ios/magpie-ios.ipa | head -6
+if ! unzip -l build/ios/magpie-ios.ipa | grep -q "Payload/magpie.app/"; then
+  echo "IPA 里没有 Payload/magpie.app/，TrollStore 会报解析错误 301" >&2
+  exit 1
+fi
 ls -lh build/ios/magpie-ios.ipa

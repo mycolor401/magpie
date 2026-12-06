@@ -195,8 +195,8 @@
       x.fill();
       x.clip();
       const [rx, ry, rr] = ROS[side];
-      rosette(x, ringSeed(side), rx, ry, rr, (k) => (k % 4 ? "rgb(0,0,0)" : "rgb(64,64,0)"), 1);
-      micro(x, side ? 168 : H - 24, "rgb(70,0,0)");
+      rosette(x, ringSeed(side), rx, ry, rr, (k) => (k % 4 ? "rgb(34,34,0)" : "rgb(120,120,0)"), 1.1);
+      micro(x, side ? 168 : H - 24, "rgb(110,0,0)");
       if (side) return;
       const [cx, cy, r] = SEAL;
       x.save();
@@ -213,7 +213,7 @@
       ringText(x, sealText(), cx, cy, r - 7, "#000");
       // the number, in ink that turns colour as an OVI numeral does
       x.font = `400 40px ${MONO}`;
-      x.fillStyle = "rgb(60,0,0)";
+      x.fillStyle = "rgb(95,0,0)";
       spaced(x, no, M + 96, 372, 14);
     }
 
@@ -272,7 +272,7 @@
       x.font = `500 ${sm(12, w.contributor)}px ${SANS}`;
       x.fillStyle = DIM;
       spaced(x, caps(w.contributor), W - M, 90, 5, "right");
-      // where a chip would be: the person, in grey
+      // where a chip would be: the person
       const ax = M, ay = 176, as = 86, ar = 15;
       x.save();
       round(x, ax, ay, as, as, ar);
@@ -396,8 +396,10 @@
   };
   const FINISH = {
     black: {
-      body: "#0b0b0c", brush: [0.6, 2.4], vignette: 0.44, bevel: "rgba(217,190,136,0.18)",
-      ring: (major) => `rgba(217,190,136,${major ? 0.016 : 0})`,
+      // black all round, edges too, as anodized metal is: its bevel catches
+      // only a little white light, never the gold of its lettering
+      body: "#0b0b0c", brush: [0.6, 2.4], vignette: 0.44, bevel: "rgba(255,255,255,0.05)",
+      ring: (major) => `rgba(217,190,136,${major ? 0.03 : 0.011})`,
       ink: "#d9c08c", dim: "#9a8660", role: "#b5a074", label: "#7d6c4c", value: "#c7b083",
       no: ["#8d7a55", "#e4cd9a"], text: "#dccdab", foot: "#9a8660", micro: "#2c261c",
       emboss: ["rgba(0,0,0,0.8)", 2.2, "rgba(255,236,200,0.16)", 1.1],
@@ -409,7 +411,7 @@
     },
     plat: {
       body: "#d3d5d9", brush: [1.3, 0.9], vignette: 0.14, bevel: "rgba(255,255,255,0.7)",
-      ring: (major) => `rgba(36,38,44,${major ? 0.03 : 0})`,
+      ring: (major) => `rgba(36,38,44,${major ? 0.045 : 0.014})`,
       ink: "#24252a", dim: "#6a6c72", role: "#4b4d53", label: "#7b7d83", value: "#36383d",
       no: ["#808288", "#2e3035"], text: "#2a2c30", foot: "#606268", micro: "#b4b6ba",
       emboss: ["rgba(0,0,0,0.12)", 1.3, "rgba(255,255,255,0.8)", 1],
@@ -419,7 +421,7 @@
     },
     gold: {
       body: "#c9a967", brush: [1.2, 1], vignette: 0.2, bevel: "rgba(255,240,205,0.6)",
-      ring: (major) => `rgba(80,56,16,${major ? 0.035 : 0})`,
+      ring: (major) => `rgba(80,56,16,${major ? 0.05 : 0.016})`,
       ink: "#35280f", dim: "#6b5528", role: "#4d3c1b", label: "#77602f", value: "#3b2e14",
       no: ["#7a6433", "#33270e"], text: "#33270e", foot: "#5c4920", micro: "#b39651",
       emboss: ["rgba(70,48,10,0.16)", 1.3, "rgba(255,244,214,0.5)", 1],
@@ -439,8 +441,11 @@
     });
   }
 
-  // the picture in grey, as engraved; left in colour if it can't be read
-  function grey(im) {
+  // the picture in its own colours (in grey it read as a memorial
+  // portrait: @biubiubiuzone on X), squared, a little quieter and darker
+  // so a photo sits in the metal instead of on it; as it is if it can't
+  // be read
+  function portrait(im) {
     const s = 256, o = document.createElement("canvas");
     o.width = o.height = s;
     const ox = o.getContext("2d");
@@ -450,8 +455,7 @@
       const d = ox.getImageData(0, 0, s, s), p = d.data;
       for (let i = 0; i < p.length; i += 4) {
         const l = 0.2126 * p[i] + 0.7152 * p[i + 1] + 0.0722 * p[i + 2];
-        const v = Math.max(0, Math.min(255, (l - 128) * 1.08 + 120));
-        p[i] = p[i + 1] = p[i + 2] = v;
+        for (let j = 0; j < 3; j++) p[i + j] = (l + (p[i + j] - l) * 0.86) * 0.94;
       }
       ox.putImageData(d, 0, 0);
     } catch (e) {}
@@ -493,11 +497,15 @@ vec3 foilLight(vec4 k, vec2 q, vec3 eye, vec3 lit, vec2 ca, vec2 cb, float metal
     g = normalize(mat2(cos(a), sin(a), -sin(a), cos(a)) * r + 1e-3);
   }
   float x = abs(dot(t, g)) * (kind < .25 ? 1700. : 1300.);
-  // the grating's bands in the one metal, no rainbow: each as bright as
-  // its light, from the metal's shade where dim to its shine where brightest
-  float y = dot(.72 * foilWave(x) + .4 * foilWave(x * .5), vec3(.42, .46, .12)) + .03;
+  // the grating's bands: in the seal, a hologram's full spectrum; in the
+  // guilloché, the microprint and the number, mostly the metal's own light
+  // (its shade where dim, its shine where brightest) with the spectrum
+  // only showing through, so the card stays one metal
+  vec3 spec = .72 * foilWave(x) + .4 * foilWave(x * .5);
+  float y = dot(spec, vec3(.42, .46, .12)) + .03;
   vec3 lo = mix(vec3(.78, .46, .14), vec3(.5, .53, .58), metal), hi = mix(vec3(1., .9, .68), vec3(1.), metal);
-  vec3 c = s * y * 1.3 * mix(lo, hi, clamp(y * 1.7, 0., 1.));
+  vec3 mono = y * 1.3 * mix(lo, hi, clamp(y * 1.7, 0., 1.));
+  vec3 c = s * mix(mono, spec + .04 * hi, kind > .25 && kind < .75 ? .7 : .34);
   // the metal itself: a faint sheen where the light falls
   c += hi * pow(max(h.z, 0.), 24.) * .04;
   // flakes in the metal, each lit at its own angle
@@ -603,7 +611,7 @@ void main() { vec4 k = texture2D(m, u); gl_FragColor = vec4(foilLight(k, u * siz
     return cv;
   }
 
-  window.magpieCard = { art, tierOf, FINISH, load, grey, holo, lights, foilShot, foilOver, GLSL };
+  window.magpieCard = { art, tierOf, FINISH, load, portrait, holo, lights, foilShot, foilOver, GLSL };
 
   const data = document.getElementById("cc-data");
   const card = document.querySelector(".cc-card");
@@ -672,7 +680,7 @@ void main() { vec4 k = texture2D(m, u); gl_FragColor = vec4(foilLight(k, u * siz
   }
   const ready = Promise.all([
     load("/img/magpie-small.svg").then((im) => { assets.bird = im; }),
-    c.pic ? load(c.pic, true).then((im) => { if (im) assets.face = grey(im); }) : null,
+    c.pic ? load(c.pic, true).then((im) => { if (im) assets.face = portrait(im); }) : null,
   ]).then(() => { draw(); card.dataset.ready = "1"; });
 
   // and this page's own band behind the card, the same ground around the
@@ -725,7 +733,7 @@ void main() { vec4 k = texture2D(m, u); gl_FragColor = vec4(foilLight(k, u * siz
   // it narrows as it goes edge-on.
   const still = matchMedia("(prefers-reduced-motion: reduce)");
   const mouse = matchMedia("(hover: hover) and (pointer: fine)");
-  const flip = card.querySelector(".cc-flip"), ground = card.querySelector(".cc-ground");
+  const flip = card.querySelector(".cc-flip"), ground = stage.querySelector(".cc-ground");
   const faces = [card.querySelector(".cc-front"), card.querySelector(".cc-back")];
   const RX = 0, RY = 0, TURN = 560, D = Math.PI / 180;
   const unit = (x, y, z) => { const l = Math.hypot(x, y, z); return [x / l, y / l, z / l]; };
@@ -754,9 +762,10 @@ void main() { vec4 k = texture2D(m, u); gl_FragColor = vec4(foilLight(k, u * siz
     // the edge that shows is the one turned toward the screen
     const e = Math.sin(b) > 0 ? [-Math.cos(b), 0, Math.sin(b)] : [Math.cos(b), 0, -Math.sin(b)];
     const k = Math.max(0, e[0] * L[0] + e[2] * L[2]);
-    // the edge in the card's metal: black gold's dark gold, platinum's
-    // and gold's bright
-    const [v0, dv, tone] = { black: [34, 130, [1, 0.8, 0.52]], plat: [120, 115, [1, 1, 1.02]], gold: [110, 120, [1, 0.84, 0.55]] }[A.tier];
+    // the edge in the card's metal: black gold's black, the anodizing
+    // going round it (only a little light, and no gold); platinum's and
+    // gold's bright
+    const [v0, dv, tone] = { black: [14, 44, [1, 1, 1.04]], plat: [120, 115, [1, 1, 1.02]], gold: [110, 120, [1, 0.84, 0.55]] }[A.tier];
     const v = v0 + k * dv;
     flip.style.setProperty("--edge", `rgb(${tone.map((t) => Math.round(Math.min(255, v * t))).join(", ")})`);
     card.classList.toggle("cc-past", Math.cos(b) < 0);

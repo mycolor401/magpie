@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"log"
 	"maps"
 	"os"
 	"path/filepath"
@@ -36,6 +37,14 @@ func init() {
 			out = append(out, usage.Known{ID: a.ID, Name: a.Name, Names: append([]string{a.ID}, a.Aliases...), UA: a.UA})
 		}
 		return out
+	}
+	// a search's agent is any of the names the agent goes by
+	sessions.AgentNames = func() map[string][]string {
+		names := map[string][]string{}
+		for _, a := range All() {
+			names[a.ID] = append(append(names[a.ID], a.SharedName(), a.Name), a.Aliases...)
+		}
+		return names
 	}
 	// the Sessions page reads the sessions of the agents in WSL distros
 	sessions.WSLHomes = wslHomes
@@ -73,6 +82,14 @@ func init() {
 		}
 		return a.DeskAt()
 	}
+	provider.CodexAppDeskList = func() string {
+		home, _ := homes()
+		a := codex(home)
+		if a.DeskList == nil {
+			return ""
+		}
+		return a.DeskList()
+	}
 	provider.CodexTakeoverOff = func() bool {
 		home, _ := homes()
 		a := codex(home)
@@ -88,6 +105,13 @@ func init() {
 	// switch of agy's account the user picked (agy_app.go)
 	if restartOnMac || restartOnWindows {
 		provider.AgyAppQuit = agyAppQuit
+	}
+	// and whether agy has `agy usage`, which magpie reads the account agy
+	// is on with by itself (agy_auto_read.go): its --version, kept per
+	// binary
+	provider.AgyVersion = func() string {
+		home, _ := homes()
+		return agy(home).InstalledVersion()
 	}
 	// and what the Codex app holds is read while Codex takes magpie's
 	// models beside its sign-in, Codex switched off in magpie or not
@@ -160,7 +184,7 @@ func codexAppRoute() (route string, out, known bool) {
 		b.WriteString("magpie.requires_openai_auth=" + t["requires_openai_auth"] + "\n")
 	}
 	if out {
-		b.WriteString("out\n")
+		b.WriteString(provider.CodexRouteOut)
 	}
 	return b.String(), out, true
 }
@@ -226,13 +250,18 @@ var others = []*Agent{
 	{ID: "kimi-code-desktop", Name: "Kimi Code Desktop", Icon: "kimi-code-desktop", UA: []string{"kimi-code-desktop"}},
 	// Kettu (kettu.sh) runs the user's own `codex app-server` with its name
 	// as clientInfo, which Codex makes its originator and User-Agent
-	// ("Kettu/0.169.0 (...)"), so its Codex turns are Kettu's and were drawn
-	// as the cube. Its icon is the app's own build/icon.png, inside an SVG.
+	// ("Kettu/0.169.0 (...)"), so its Codex turns were Kettu's and drawn
+	// as the cube. The gateway counts those, with Codex's turn headers, as
+	// Codex's now (codexForHost), as it does T3 Code's and Orca's; the name
+	// is kept for the rest and for calls recorded before. Its icon is the
+	// app's own build/icon.png, inside an SVG.
 	{ID: "kettu", Name: "Kettu", Icon: "kettu-color", UA: []string{"kettu"}},
 	// Raft (slock's raft-computer) runs Pi in each of its agents' folders;
 	// Sessions lists those as Raft's (internal/sessions/raft.go), while
 	// their requests say "pi (…)" and are Pi's
 	{ID: "raft", Name: "Raft", Icon: "generic"},
+	// The Amp usage plugin reports its calls under this client ID (#6158)
+	{ID: "amp", Name: "Amp", Icon: "amp-color"},
 	// CatPaw (Meituan's CatPaw IDE) runs its agent on its own models;
 	// Sessions lists its conversations (internal/sessions/catpaw.go). Its
 	// icon is the app's own, CatPawAI.icns of catpawai.dmg, cut to its tile
@@ -248,10 +277,26 @@ var others = []*Agent{
 	// <gateway>/agent/infinitary/v1, as memory is by its token. Its icon is
 	// the app's own packaging/build/icon.png at 64px, inside an SVG (#8465).
 	{ID: "infinitary", Name: "Infinitary", Icon: "infinitary-color"},
+	// Proval (seoes/proval) is a code-review server the user points at a
+	// model provider in its own web dashboard, kept in its database, so
+	// there is no config magpie can write. Its model calls go out with the
+	// User-Agent "Proval" and nothing after it (apps/api/src/agent/llm/
+	// sender.ts, createLLMFetch), which is its id, matched whole as a name,
+	// so it needs no UA prefix that a longer name could start with. Its
+	// model list goes out as the OpenAI SDK's own ("OpenAI/JS 4.x"), which
+	// only the key magpie-proval names. The icon is Proval's own mark,
+	// packages/asset/mark.svg, its corners rounded as its dashboard draws it
+	// (Norcleeh on Discord).
+	{ID: "proval", Name: "Proval", Icon: "proval-color"},
 	// Magpie Memory reading conversations into memories: its requests are
 	// made as memdistill.Agent, by its token and never a User-Agent, and
 	// drawn with the brain the Library's Memory tab has (the owner, 11-12)
 	{ID: "memory", Name: "Memory", Icon: "memory"},
+	// Hindsight (vectorize-io/hindsight) is an OpenAI-compatible memory
+	// backend called by its own app and agent. It isn't an agent magpie
+	// configures, but its requests are a first-class Usage and Routing client
+	// drawn with Hindsight's own mark (#6177)
+	{ID: "hindsight", Name: "Hindsight", Icon: "hindsight", Aliases: []string{"hindsight-agent"}, UA: []string{"hindsight"}},
 }
 
 // Clients is everyone whose requests the gateway knows by name: every
@@ -345,6 +390,7 @@ func onMachine(home, cfg string) []*Agent { return dropMoved(onMachineAll(home, 
 func onMachineAll(home, cfg string) []*Agent {
 	return append([]*Agent{
 		claude(home),
+		ccHaha(home),
 		claudeDesktop(home),
 		claudeScience(),
 		codex(home),
@@ -364,6 +410,7 @@ func onMachineAll(home, cfg string) []*Agent {
 		omo(home),
 		primeAgent(home),
 		mu(home),
+		feynman(home),
 		goose(home, cfg),
 		cursor(home),
 		cursorLocal(),
@@ -376,6 +423,7 @@ func onMachineAll(home, cfg string) []*Agent {
 		air(home, cfg),
 		airIDE(home, cfg),
 		copilot(home, cfg),
+		copilotApp(home),
 		crush(home, cfg),
 		dsh(home),
 		dsbot(home),
@@ -421,9 +469,11 @@ func onMachineAll(home, cfg string) []*Agent {
 		obsidian(home, cfg),
 		tuanjieCowork(home),
 		newMax(home),
+		popAgent(home),
 		piDesktop(home),
 		liveAgent(home),
 		raycast(home),
+		tinycast(home),
 		kiroCrew(home),
 		t3code(home),
 		orca(home, cfg),
@@ -761,6 +811,12 @@ func magpieProviderJSONOn(shape, catalog, gw, api string) any {
 				e["reasoning"] = true
 			}
 			e["variants"] = openCodeModelVariants(m, api)
+			// each model on its own API: one not on the provider's names
+			// its package, models.dev's per-model provider.npm, which
+			// OpenCode 2 reads as the model's package (migrate.ts)
+			if own := openCodeAPIOf(m, api); api == openCodeEach && own != "" {
+				e["provider"] = map[string]any{"npm": openCodePackages[own]}
+			}
 			// OpenCode counts a session's cost by it, in USD per million
 			// tokens (models.dev's cost; OpenCode 2.0.25 reads input,
 			// output, cache_read, cache_write), and counted 0 without it
@@ -967,8 +1023,11 @@ func objectPairs(raw []byte) orderedJSON {
 //     the same folder through a host of its own (desktop/scripts/kyrn,
 //     qybaihe/mu b71cd18) that magpie hasn't tried with Gemini's API, so
 //     it goes the way Pi's folder does.
+//   - Feynman (feynman.go) runs its bundled Pi 1.7.0 on its own folder,
+//     with extensions of its own (Pi packages it installs) that magpie
+//     hasn't tried with Gemini's API, so it goes the way Pi's folder does.
 func piAsked(agentID string, m catalog.Model) catalog.Model {
-	if agentID == "stepcode" || agentID == "pi" || agentID == "mu" {
+	if agentID == "stepcode" || agentID == "pi" || agentID == "mu" || agentID == "feynman" {
 		m.APIs = slices.DeleteFunc(slices.Clone(m.APIs), func(a string) bool { return a == string(provider.Gemini) })
 	}
 	return m
@@ -1516,9 +1575,13 @@ func sameGateway(base, v1 string) bool {
 }
 
 func opencode(home, cfg string) *Agent {
-	return openCodeLike(here(home), "opencode", "OpenCode", "opencode", "opencode",
+	a := openCodeLike(here(home), "opencode", "OpenCode", "opencode", "opencode",
 		openCodeDir(cfg), filepath.Join(home, ".local", "share", "opencode", "auth.json"),
 		[]string{"opencode"}, "oc")
+	// one of its desktop apps, which runs its own opencode on this config,
+	// before it has made the folder (opencode_desktop.go)
+	a.sign = func() bool { return (&Agent{ID: "opencode"}).HasApp() }
+	return a
 }
 
 // opencodeIn is OpenCode in a WSL distro (see wsl.go): its config in
@@ -1779,15 +1842,8 @@ func piLikeKeyed(at place, id, name, dir string, key func() string) *Agent {
 	if id == "pi" {
 		telemetry = piTelemetry(at, path)
 	}
-	// pi-subagents' model, Pi's only (pi_subagents.go): on one of magpie's,
-	// providers.magpie stays while the main model leaves it
-	subOnMagpie := func() bool {
-		if id != "pi" {
-			return false
-		}
-		v, _ := get(piSubagentKey)
-		return piOnMagpie(v)
-	}
+	// pi-subagents' model, Pi's only (pi_subagents.go): one of magpie's
+	// brings providers.magpie into models.json as the main model does
 	options := func(cur string) []Option {
 		return withVia(ownOptionsFrom(piRegistry(id), auth, cur), id, magpieID+"/")
 	}
@@ -1795,6 +1851,26 @@ func piLikeKeyed(at place, id, name, dir string, key func() string) *Agent {
 		Telemetry: telemetry,
 		ID:        id, Name: name, Icon: id, Bin: id, Dir: dir, Path: path, Spelled: prefixed,
 		Restore: before.restore,
+		// providers.magpie outlives the model fields that brought it in, for
+		// sessions started with --model magpie/... (#8392): while it is
+		// there the agent stays connected, its catalog kept current by Sync,
+		// and Disconnect takes it out
+		Joined: func() bool {
+			_, has := edit.GetJSON(modelsPath, "providers."+magpieID)
+			return has
+		},
+		Unwire: func() error {
+			if _, has := edit.GetJSON(modelsPath, "providers."+magpieID); !has {
+				return extension()
+			}
+			main := pairGet(get, "defaultProvider", "defaultModel")()
+			sub, _ := get(piSubagentKey)
+			log.Printf("%s: taking providers.%s out of %s (model %s, subagents %s)", name, magpieID, modelsPath, orDefault(main), orDefault(sub))
+			if err := edit.DelJSON(modelsPath, "providers."+magpieID); err != nil {
+				return err
+			}
+			return extension()
+		},
 		Check: func() string {
 			if p, _ := get("defaultProvider"); p != magpieID {
 				return ""
@@ -1842,13 +1918,9 @@ func piLikeKeyed(at place, id, name, dir string, key func() string) *Agent {
 						if err := edit.DelJSON(path, "defaultProvider", "defaultModel"); err != nil {
 							return err
 						}
-						// the subagents still on one of magpie's keep its
-						// provider (pi_subagents.go)
-						if !subOnMagpie() {
-							if err := edit.DelJSON(modelsPath, "providers."+magpieID); err != nil {
-								return err
-							}
-						}
+						// providers.magpie stays, for sessions started
+						// with --model magpie/... (#8392); Disconnect
+						// takes it out (Unwire)
 						if err := extension(); err != nil {
 							return err
 						}
@@ -1915,8 +1987,9 @@ func piLikeKeyed(at place, id, name, dir string, key func() string) *Agent {
 	}
 	if id == "pi" {
 		// the model pi-subagents runs subagents on (pi_subagents.go): one of
-		// magpie's needs providers.magpie, as the main model's does, which
-		// goes again with the last of them
+		// magpie's needs providers.magpie, as the main model's does; changing
+		// fields keeps the catalog for explicit launches, and Unwire removes
+		// it on Disconnect
 		writeSub := func() error {
 			if _, has := edit.GetJSON(modelsPath, "providers."+magpieID); !has && !viaExt() {
 				if p, _ := get("defaultProvider"); p != magpieID {
@@ -1925,20 +1998,34 @@ func piLikeKeyed(at place, id, name, dir string, key func() string) *Agent {
 			}
 			return writeMagpie()
 		}
-		dropSub := func() error {
-			if p, _ := get("defaultProvider"); p == magpieID {
-				return nil
-			}
-			if err := edit.DelJSON(modelsPath, "providers."+magpieID); err != nil {
+		a.Fields = append(a.Fields, piSubagentField(at, id, dir, path, writeSub, options))
+		// a subagent model Pi is no longer given makes pi-subagents refuse
+		// every run: the sync takes it off, and puts it back once Pi has
+		// it again (piSubagentSynced)
+		subGone := at.key(id + ".subagent.gone")
+		catalogSync, rename := a.Sync, a.RenameRefs
+		a.Sync = func() error {
+			if err := catalogSync(); err != nil {
 				return err
 			}
-			return extension()
+			offered := magpieOffered(modelsPath)
+			if viaExt() {
+				// pi-magpie's live list, as the gateway gives it Pi
+				ms := sharedModels(id)
+				offered = offeredSet(len(ms), func(i int) string { return ms[i].ID })
+			}
+			return piSubagentSynced(a, offered, options, subGone)
 		}
-		a.Fields = append(a.Fields, piSubagentField(at, id, dir, path, writeSub, dropSub, options))
+		a.RenameRefs = func(from, to string) (bool, error) {
+			piSubagentGoneRename(subGone, from, to)
+			return rename(from, to)
+		}
 		// and the level it runs them at, whatever model they are on
 		a.Fields = append(a.Fields, piSubagentEffortField(at, id, dir, path))
 		// the protocol it asks magpie's models on (pi_protocol.go)
 		a.Fields = append(a.Fields, piProtocolField(at, modelsPath, writeMagpie, viaExt))
+		// prompt cache and session-affinity provider settings (pi_compat.go)
+		a.Fields = append(a.Fields, piCompatFields(at, modelsPath, viaExt)...)
 	}
 	return a
 }
@@ -1986,13 +2073,14 @@ func gooseIn(at place, cfg string) *Agent {
 			return ""
 		},
 		// a goose on PATH may be pressly's database migration tool, a Go
-		// program; Block's goose is Rust, so a Go goose is not the agent
+		// program; Block's goose is Rust, so a Go goose is not the agent,
+		// and Block's may be further down PATH
 		detect: func() bool {
 			if agentDir(filepath.Dir(path)) {
 				return true
 			}
-			bin, err := proc.Look("goose")
-			return err == nil && !goProgram(bin)
+			bin, _ := proc.Look("goose")
+			return binPast(bin, "goose", goProgram) != ""
 		},
 		Fields: []Field{{
 			Key: "model", Label: "model",

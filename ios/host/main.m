@@ -20,8 +20,9 @@
 
 static NSString *const kMagpieHost = @"127.0.0.1";
 static NSString *const kMagpiePort = @"3430";
-// 固定下来：壳自己拼页面链接，不用去解析子进程的 stdout
-static NSString *const kMagpieKey = @"magpie-ios";
+// magpie 要求 MAGPIE_WEB_KEY 至少 16 个字符，短了它会直接退出：
+//   magpie: MAGPIE_WEB_KEY is N characters; it needs at least 16
+static NSString *const kMagpieKey = @"magpie-ios-gateway";
 
 @interface MagpieAppDelegate : UIResponder <UIApplicationDelegate>
 @property (nonatomic, strong) UIWindow *window;
@@ -88,7 +89,6 @@ static NSString *const kMagpieKey = @"magpie-ios";
 }
 
 - (void)applicationDidEnterBackground:(UIApplication *)application {
-  // 回前台时会调 waitForServer，子进程没了就重新拉起来
   if (self.childPid > 0) {
     int status = 0;
     if (waitpid(self.childPid, &status, WNOHANG) == self.childPid) {
@@ -122,6 +122,9 @@ static NSString *const kMagpieKey = @"magpie-ios";
     return;
   }
   chmod(exe.fileSystemRepresentation, 0755);
+
+  // 跑不起来时最可能是签名：未签名二进制在 iOS 上会 Killed: 9。
+  // TrollStore 装的时候会给 app 内所有 Mach-O 重新 ldid，这里不处理。
 
   NSString *support = [NSSearchPathForDirectoriesInDomains(NSApplicationSupportDirectory,
                                                            NSUserDomainMask, YES) firstObject];
@@ -319,6 +322,6 @@ static NSString *const kMagpieKey = @"magpie-ios";
 
 int main(int argc, char *argv[]) {
   @autoreleasepool {
-    return UIApplicationMain(argc, argv, nil, NSStringFromClass([MagpieAppDelegate class]));
+    return UIApplicationMain(argc, argv, NULL, NSStringFromClass([MagpieAppDelegate class]));
   }
 }

@@ -3,12 +3,15 @@ name: iOS IPA
 # 把 magpie 打成 iOS 能跑的东西：核心是 nogui 构建（和 Termux 那条路一样，
 # 纯 Go、不链 Wails/GTK），由内置的 web UI 提供界面。
 #
-# 关键：二进制必须用 GOOS=ios 编译（虽然代码是纯 Go，但 iOS 内核检查
-# Mach-O 的 LC_BUILD_VERSION 平台字段，darwin 平台（platform=1）的二进制
-# 在设备上 exec 会直接 Killed: 9，ldid 签名也没用）。GOOS=ios 强制 cgo，
-# 所以这一步必须在 macOS runner 上做。
+# 两条路都试过了，记录在这里：
+#  1. GOOS=darwin 纯 Go 二进制：编得出来，但 Mach-O 的 LC_BUILD_VERSION 平台是
+#     macOS(1)，iOS 内核在 exec 时直接 Killed: 9，ldid 签名也救不了。
+#  2. GOOS=ios（强制 cgo）：编译失败，internal/dirent/watch_darwin.go 用了
+#     FSEvents（iOS 没有），coreml 还有 availability 问题。
 #
-# 出包后发到固定 tag 的 Release（ios-ipa）：Release 资产匿名可下载。
+# 所以用第三条：ubuntu 上照旧交叉编译 darwin/arm64（纯 Go，不碰 cgo），
+# 再到 macOS 上用 vtool 把 LC_BUILD_VERSION 改成 ios 15.0 —— 只改平台标识，
+# 不动任何代码。
 
 on:
   workflow_dispatch:
@@ -23,8 +26,8 @@ permissions:
 
 jobs:
   binary:
-    name: magpie (ios/arm64)
-    runs-on: macos-latest
+    name: magpie (darwin/arm64, nogui)
+    runs-on: ubuntu-latest
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
@@ -34,38 +37,53 @@ jobs:
           go-version-file: go.mod
           cache: true
 
-      - name: Show toolchain
-        run: |
-          go version
-          xcodebuild -version || true
-          xcrun -sdk iphoneos --show-sdk-path
-
       - name: Pack embedded UI assets
         run: |
           set -euo pipefail
           go run ./build/assetpack internal/gui/assets internal/gui/assets.zip
           ls -lh internal/gui/assets.zip
 
-      - name: Build magpie (GOOS=ios arm64)
+      - name: Build magpie (darwin/arm64)
         run: |
-          set -o pipefail
-          SDK="$(xcrun -sdk iphoneos --show-sdk-path)"
+          set -euo pipefail
           mkdir -p build/ios
-          rc=0
-          CGO_ENABLED=1 GOOS=ios GOARCH=arm64 \
-            CC="$(xcrun -sdk iphoneos -f clang)" \
-            CGO_CFLAGS="-arch arm64 -target arm64-apple-ios15.0 -isysroot $SDK" \
-            CGO_LDFLAGS="-arch arm64 -target arm64-apple-ios15.0 -isysroot $SDK" \
+          CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 \
             go build -tags "nogui packedassets grpcnotrace" -trimpath \
               -ldflags="-s -w -X main.version=ios-ipa" \
-              -o build/ios/magpie . > build/ios/go-ios.log 2>&1 || rc=$?
+              -o build/ios/magpie-darwin .
+          file build/ios/magpie-darwin
+          ls -lh build/ios/magpie-darwin
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: magpie-darwin-arm64
+          path: build/ios/magpie-darwin
+          retention-days: 30
+
+  ipa:
+    name: IPA
+    needs: binary
+    runs-on: macos-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: magpie-darwin-arm64
+          path: build/ios
+
+      - name: Retarget Mach-O to iOS
+        run: |
+          set -o pipefail
+          rc=0
+          xcrun vtool -set-build-version ios 15.0 15.0 -replace \
+            -output build/ios/magpie build/ios/magpie-darwin > build/ios/vtool.log 2>&1 || rc=$?
           if [ "$rc" -ne 0 ]; then
-            echo "::error::GOOS=ios 编译失败 rc=$rc"
-            grep -n -iE "error|cannot|undefined|no such|unsupported" build/ios/go-ios.log \
-              | head -n 5 | while IFS= read -r line; do echo "::error::$line"; done
-            tail -n 8 build/ios/go-ios.log \
-              | while IFS= read -r line; do echo "::error::tail $line"; done
-            exit "$rc"
+            echo "::warning::-replace 失败，改用新增 LC_BUILD_VERSION"
+            cat build/ios/vtool.log
+            xcrun vtool -set-build-version ios 15.0 15.0 \
+              -output build/ios/magpie build/ios/magpie-darwin
           fi
           file build/ios/magpie
           ls -lh build/ios/magpie
@@ -93,27 +111,8 @@ jobs:
                       sys.exit('platform is not iOS — 设备上 exec 会被 Killed: 9')
               off += size
           if not found:
-              print('no LC_BUILD_VERSION')
+              sys.exit('no LC_BUILD_VERSION — vtool 没生效')
           PY
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: magpie-ios-arm64
-          path: build/ios/magpie
-          retention-days: 30
-
-  ipa:
-    name: IPA
-    needs: binary
-    runs-on: macos-latest
-    timeout-minutes: 40
-    steps:
-      - uses: actions/checkout@v4
-
-      - uses: actions/download-artifact@v4
-        with:
-          name: magpie-ios-arm64
-          path: build/ios
 
       - name: Build host app and pack IPA
         run: |
@@ -134,7 +133,8 @@ jobs:
         if: success()
         run: |
           cp build/ios/magpie build/ios/magpie-ios-arm64
-          ls -lh build/ios/magpie-ios.ipa build/ios/magpie-ios-arm64
+          gzip -9 -c build/ios/magpie > build/ios/magpie-ios-arm64.gz
+          ls -lh build/ios/magpie-ios.ipa build/ios/magpie-ios-arm64 build/ios/magpie-ios-arm64.gz
 
       - name: Publish to release
         if: success()
@@ -143,15 +143,18 @@ jobs:
           tag_name: ios-ipa
           name: magpie iOS 产物 (latest)
           body: |
-            自动构建的 magpie iOS 产物。
+            自动构建的 magpie iOS 产物（platform=iOS 的 Mach-O）。
 
-            - `magpie-ios.ipa`：magpie（`GOOS=ios` arm64）+ WKWebView 壳，TrollStore 安装
-            - `magpie-ios-arm64`：裸二进制（platform=iOS），越狱侧常驻用：
-              放 `/var/mobile/bin/magpie`，`ldid -S` 签名，再由 launchd 拉起
+            - `magpie-ios.ipa`：magpie + WKWebView 壳，TrollStore 安装
+            - `magpie-ios-arm64`：裸二进制（86 MB），越狱侧用：
+              `/var/mobile/bin/magpie` + `ldid -S` + launchd
+            - `magpie-ios-arm64.gz`：同一个二进制的 gzip（约 39 MB），手机下载省一半流量，
+              下完 `gunzip` 即可
             - 页面：`http://127.0.0.1:3430/?k=magpie-ios`，网关 `127.0.0.1:3425`
           files: |
             build/ios/magpie-ios.ipa
             build/ios/magpie-ios-arm64
+            build/ios/magpie-ios-arm64.gz
             build/ios/ipa-info.txt
           draft: false
           prerelease: false
@@ -164,11 +167,11 @@ jobs:
             echo
             if [ -f build/ios/magpie-ios.ipa ]; then
               echo '```'
-              ls -lh build/ios/magpie-ios.ipa
+              ls -lh build/ios/magpie-ios.ipa build/ios/magpie-ios-arm64.gz 2>/dev/null || true
               cat build/ios/ipa-info.txt 2>/dev/null || true
               echo '```'
               echo 'IPA: https://github.com/mycolor401/magpie/releases/download/ios-ipa/magpie-ios.ipa'
-              echo '二进制: https://github.com/mycolor401/magpie/releases/download/ios-ipa/magpie-ios-arm64'
+              echo 'gz:  https://github.com/mycolor401/magpie/releases/download/ios-ipa/magpie-ios-arm64.gz'
             else
               echo 'IPA 没有产出。'
             fi
@@ -181,6 +184,6 @@ jobs:
           path: |
             build/ios/magpie-ios.ipa
             build/ios/ipa-build.log
-            build/ios/go-ios.log
+            build/ios/vtool.log
           if-no-files-found: warn
           retention-days: 30

@@ -5,14 +5,15 @@ name: iOS app (deb)
 # 为什么是 deb 而不是 IPA：TrollStore 安装 IPA 时会用它自己的 entitlements
 # 重签 app 内所有 Mach-O（application-identifier = TROLLTROLL.*，不带
 # no-sandbox），app 里的 posix_spawn 直接被拒（EPERM）；deb 由 postinst
-# 自己 ldid 签名，没人覆盖，实测壳能正常拉起 magpie。
+# 自己 ldid 签名，没人覆盖。
 #
 # 三个 job：
 #   app — macOS 上编 magpie 二进制、vtool 改 Mach-O 平台为 iOS、
 #         install_name_tool 改 dylib 路径、clang 编 ObjC 壳、sips 出图标
 #   deb — ubuntu 上用 dpkg-deb 组装，Architecture 必须写 iphoneos-arm64e，
 #         发到固定 tag 的 Release，并用 REST API 清掉 IPA 时代的旧资产
-#   bun — 实验：把 Bun（macOS arm64）改成 iOS 平台，验证插件系统能不能用
+#   bun — 实验：macOS 版 Bun 改成 iOS 平台 + 编 bunshim（fishhook 掉
+#         macOS 专有的 pthread_jit_write_protect_np），验证插件系统能不能用
 
 on:
   workflow_dispatch:
@@ -208,10 +209,10 @@ jobs:
             magpie 的 iOS 越狱 app。
 
             **安装**：下载 `magpie-ios.deb`，在 Sileo 里安装（或在 Filza 里点开选 Sileo）。
-            装完桌面出现 magpie 图标，点开就是内置 web UI，key 已自动带好。
 
-            `bun-ios-arm64.gz` 是实验产物：把 Bun 运行时改成了 iOS 平台，
-            用来验证 magpie 的插件系统能不能在这个设备上跑（解压后 `ldid -S` 再执行）。
+            `bun-ios-arm64.gz` + `bunshim.dylib` + `bun-setup.sh` 是插件系统的实验产物：
+            把 macOS 版 Bun 改成 iOS 平台，再用 bunshim 把 macOS 专有的
+            `pthread_jit_write_protect_np` 重定向掉。
 
             - 页面：`http://127.0.0.1:3430/?k=magpie-ios-gateway`
             - 网关：`http://127.0.0.1:3425`
@@ -243,7 +244,6 @@ jobs:
           unzip -o -q /tmp/bun.zip -d /tmp/bunx
           BIN=$(find /tmp/bunx -type f -name bun | head -1)
           echo "BIN=$BIN"
-          file "$BIN" || true
           cp "$BIN" build/bun/bun-macos
           chmod 755 build/bun/bun-macos
           echo "--- 原始依赖 ---"
@@ -289,7 +289,29 @@ jobs:
               off += size
           print('no LC_BUILD_VERSION')
           PY
+
+      - name: Build bunshim.dylib
+        run: |
+          set -euo pipefail
+          SDK="$(xcrun -sdk iphoneos --show-sdk-path)"
+          curl -fsSL -o build/bun/fishhook.c \
+            https://raw.githubusercontent.com/facebook/fishhook/main/fishhook.c
+          curl -fsSL -o build/bun/fishhook.h \
+            https://raw.githubusercontent.com/facebook/fishhook/main/fishhook.h
+          ls -lh build/bun/fishhook.*
+          xcrun -sdk iphoneos clang \
+            -arch arm64 -target arm64-apple-ios15.0 -isysroot "$SDK" \
+            -dynamiclib -O2 -I build/bun \
+            -o build/bun/bunshim.dylib \
+            ios/bun-shim/bunshim.c build/bun/fishhook.c
+          file build/bun/bunshim.dylib
+          otool -L build/bun/bunshim.dylib || true
+
+      - name: Pack
+        run: |
+          set -euo pipefail
           gzip -9 -c build/bun/bun > build/bun/bun-ios-arm64.gz
+          cp ios/bun-shim/bun-setup.sh build/bun/bun-setup.sh
           ls -lh build/bun/
 
       - name: Upload bun to release
@@ -298,7 +320,10 @@ jobs:
         with:
           tag_name: ios-ipa
           name: magpie iOS (越狱 deb)
-          files: build/bun/bun-ios-arm64.gz
+          files: |
+            build/bun/bun-ios-arm64.gz
+            build/bun/bunshim.dylib
+            build/bun/bun-setup.sh
           draft: false
           prerelease: false
 

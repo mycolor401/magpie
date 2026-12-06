@@ -23,12 +23,22 @@ rm -rf "$PAYLOAD" "build/ios/magpiehost"
 mkdir -p "$APP"
 
 echo "→ 编译宿主壳（iphoneos, arm64）"
+# CGRectInset 在 CoreGraphics、CGRect 在 CoreGraphics，UIKit.tbd 不替它导出；
+# AVAudioSession 在 AVFoundation；dispatch_* 在 libSystem（自动链）。
 xcrun -sdk iphoneos clang \
   -arch arm64 \
   -target arm64-apple-ios15.0 \
   -isysroot "$SDK" \
-  -fobjc-arc -O2 -Wall \
-  -framework UIKit -framework WebKit -framework AVFoundation \
+  -fobjc-arc -O2 -Wall -Wno-unused-parameter \
+  -framework Foundation \
+  -framework UIKit \
+  -framework CoreGraphics \
+  -framework QuartzCore \
+  -framework WebKit \
+  -framework AVFoundation \
+  -framework CoreMedia \
+  -framework CoreVideo \
+  -framework AudioToolbox \
   -o "build/ios/magpiehost" \
   ios/host/main.m
 
@@ -50,9 +60,9 @@ for cand in site/public/img/icon-1024.png site/public/img/icon-256.png internal/
 done
 if [ -n "$ICON" ]; then
   echo "→ 图标来自 $ICON"
-  /usr/bin/sips -z 120 120 "$ICON" --out "$APP/AppIcon60x60@2x.png" >/dev/null || true
-  /usr/bin/sips -z 180 180 "$ICON" --out "$APP/AppIcon60x60@3x.png" >/dev/null || true
-  /usr/bin/sips -z 1024 1024 "$ICON" --out "$APP/AppIcon1024.png" >/dev/null || true
+  /usr/bin/sips -z 120 120 "$ICON" --out "$APP/AppIcon60x60@2x.png" >/dev/null 2>&1 || true
+  /usr/bin/sips -z 180 180 "$ICON" --out "$APP/AppIcon60x60@3x.png" >/dev/null 2>&1 || true
+  /usr/bin/sips -z 1024 1024 "$ICON" --out "$APP/AppIcon1024.png" >/dev/null 2>&1 || true
   /usr/libexec/PlistBuddy -c "Add :CFBundleIcons dict" "$APP/Info.plist" >/dev/null 2>&1 || true
   /usr/libexec/PlistBuddy -c "Add :CFBundleIcons:CFBundlePrimaryIcon dict" "$APP/Info.plist" >/dev/null 2>&1 || true
   /usr/libexec/PlistBuddy -c "Add :CFBundleIcons:CFBundlePrimaryIcon:CFBundleIconFiles array" "$APP/Info.plist" >/dev/null 2>&1 || true
@@ -69,6 +79,7 @@ codesign --force --sign - "$APP" >/dev/null 2>&1 || true
   echo "host:   $(file -b "$APP/MagpieHost")"
   echo "magpie: $(file -b "$APP/magpie")"
   echo "size:   $(du -sh "$APP" | cut -f1)"
+  otool -l "$APP/magpie" | grep -A4 LC_BUILD_VERSION | head -20 || true
 } | tee build/ios/ipa-info.txt
 
 echo "→ 打包 IPA"

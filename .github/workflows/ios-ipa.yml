@@ -1,16 +1,6 @@
 name: iOS app (deb)
 
-# 产物：一个 deb，Sileo 装完即用。
-#
-# 结构：
-#   /Applications/magpie.app        纯前端（WKWebView，不 spawn 任何东西）
-#   /usr/bin/magpie                网关二进制（iOS 平台、dylib 路径已改）
-#   /usr/bin/magpie-bun            改造过的 Bun（平台/路径改好 + shim 硬依赖）
-#   /usr/bin/bunshim.dylib         补 macOS 专有符号，bun 靠 @loader_path 加载
-#   postinst                        签名 + 生成 launchd daemon + bootstrap + uicache
-#
-# 为什么 app 不 spawn：Dopamine 下 app 进程 exec 一律 EPERM（三次对照都失败），
-# 只有 launchd 启动的进程能 exec。所以后端放 daemon，app 只等 127.0.0.1:3430。
+# 产物：一个 deb，Sileo 装完即用（daemon 后端 + 前端 app + 改好的 bun）。
 
 on:
   workflow_dispatch:
@@ -34,18 +24,13 @@ jobs:
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
-
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
           cache: true
-
       - name: Pack embedded UI assets
-        run: |
-          set -euo pipefail
-          go run ./build/assetpack internal/gui/assets internal/gui/assets.zip
-
-      - name: Build magpie gateway (darwin/arm64 -> iOS)
+        run: go run ./build/assetpack internal/gui/assets internal/gui/assets.zip
+      - name: Build gateway (darwin/arm64 -> iOS)
         run: |
           set -o pipefail
           mkdir -p build/app
@@ -60,32 +45,28 @@ jobs:
           for lib in $(otool -L build/app/magpie | tail -n +2 | awk '{print $1}'); do
             case "$lib" in
               */Versions/*/*)
-                new=$(printf '%s' "$lib" | sed -E 's#/Versions/[A-Za-z]+/#/#')
-                xcrun install_name_tool -change "$lib" "$new" build/app/magpie || true
+                xcrun install_name_tool -change "$lib" \
+                  "$(printf '%s' "$lib" | sed -E 's#/Versions/[A-Za-z]+/#/#')" build/app/magpie || true
                 ;;
             esac
           done
-          file build/app/magpie
-
       - name: Build frontend host + icons
         run: |
           set -euo pipefail
           SDK="$(xcrun -sdk iphoneos --show-sdk-path)"
-          xcrun -sdk iphoneos clang \
-            -arch arm64 -target arm64-apple-ios15.0 -isysroot "$SDK" \
+          xcrun -sdk iphoneos clang -arch arm64 -target arm64-apple-ios15.0 -isysroot "$SDK" \
             -fobjc-arc -O2 -Wall -Wno-unused-parameter \
             -framework Foundation -framework UIKit -framework CoreGraphics \
             -framework QuartzCore -framework WebKit \
             -o build/app/MagpieHost ios/host/main.m
           ICON=""
-          for cand in site/public/img/icon-1024.png site/public/img/icon-256.png internal/gui/icon-1024.png; do
-            if [ -f "$cand" ]; then ICON="$cand"; break; fi
+          for c in site/public/img/icon-1024.png site/public/img/icon-256.png internal/gui/icon-1024.png; do
+            [ -f "$c" ] && ICON="$c" && break
           done
           [ -z "$ICON" ] && { echo "::error::找不到图标"; exit 1; }
           sips -z 120 120 "$ICON" --out build/app/AppIcon60x60@2x.png >/dev/null
           sips -z 180 180 "$ICON" --out build/app/AppIcon60x60@3x.png >/dev/null
           sips -z 1024 1024 "$ICON" --out build/app/AppIcon1024.png >/dev/null
-
       - uses: actions/upload-artifact@v4
         with:
           name: magpie-app
@@ -98,19 +79,15 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
-
-      - name: Download bun and retarget to iOS
+      - name: Download bun, retarget, fix dylib paths
         run: |
           set -o pipefail
           mkdir -p build/bun
           curl -fsSL -o /tmp/bun.zip \
             "https://github.com/oven-sh/bun/releases/latest/download/bun-darwin-aarch64.zip"
           unzip -o -q /tmp/bun.zip -d /tmp/bunx
-          BIN=$(find /tmp/bunx -type f -name bun | head -1)
-          cp "$BIN" build/bun/bun-macos
+          cp "$(find /tmp/bunx -type f -name bun | head -1)" build/bun/bun-macos
           chmod 755 build/bun/bun-macos
-          echo "--- 原始依赖 ---"
-          otool -L build/bun/bun-macos || true
           xcrun vtool -set-build-version ios 15.0 15.0 -replace \
             -output build/bun/bun build/bun/bun-macos || \
           xcrun vtool -set-build-version ios 15.0 15.0 \
@@ -118,30 +95,27 @@ jobs:
           for lib in $(otool -L build/bun/bun | tail -n +2 | awk '{print $1}'); do
             case "$lib" in
               */Versions/*/*)
-                new=$(printf '%s' "$lib" | sed -E 's#/Versions/[A-Za-z]+/#/#')
-                echo "change: $lib -> $new"
-                xcrun install_name_tool -change "$lib" "$new" build/bun/bun || true
+                xcrun install_name_tool -change "$lib" \
+                  "$(printf '%s' "$lib" | sed -E 's#/Versions/[A-Za-z]+/#/#')" build/bun/bun || true
                 ;;
             esac
           done
-
       - name: Build bunshim.dylib
         run: |
           set -euo pipefail
           SDK="$(xcrun -sdk iphoneos --show-sdk-path)"
-          xcrun -sdk iphoneos clang \
-            -arch arm64 -target arm64-apple-ios15.0 -isysroot "$SDK" \
+          xcrun -sdk iphoneos clang -arch arm64 -target arm64-apple-ios15.0 -isysroot "$SDK" \
             -dynamiclib -O2 -install_name @loader_path/bunshim.dylib \
             -o build/bun/bunshim.dylib ios/bun-shim/bunshim.c
-          otool -L build/bun/bunshim.dylib || true
-
-      - name: Make shim a hard dependency of bun
+      - name: Make shim a hard dependency
         run: |
           set -o pipefail
           python3 ios/bun-shim/add_dylib.py build/bun/bun "@loader_path/bunshim.dylib"
-          echo "--- 注入后的依赖 ---"
-          otool -L build/bun/bun || true
-
+          otool -L build/bun/bun
+      - name: Retarget the JIT symbol import to the shim
+        run: |
+          set -o pipefail
+          python3 ios/bun-shim/retarget_import.py build/bun/bun "bunshim.dylib"
       - uses: actions/upload-artifact@v4
         with:
           name: bun-for-ios
@@ -157,48 +131,35 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
-
       - uses: actions/download-artifact@v4
         with:
           name: magpie-app
           path: build/app
-
       - uses: actions/download-artifact@v4
         with:
           name: bun-for-ios
           path: build/bun
-
       - name: Assemble deb
         run: |
           set -euo pipefail
           APP="build/deb/Applications/magpie.app"
           mkdir -p "$APP" build/deb/usr/bin build/deb/DEBIAN dist
-
           cp ios/host/Info.plist "$APP/"
           cp build/app/MagpieHost "$APP/"
-          cp build/app/AppIcon60x60@2x.png "$APP/"
-          cp build/app/AppIcon60x60@3x.png "$APP/"
-          cp build/app/AppIcon1024.png "$APP/"
+          cp build/app/AppIcon60x60@2x.png build/app/AppIcon60x60@3x.png build/app/AppIcon1024.png "$APP/"
           chmod 755 "$APP/MagpieHost"
           chmod 644 "$APP/Info.plist" "$APP"/*.png
-
           cp build/app/magpie build/deb/usr/bin/magpie
           cp build/bun/bun build/deb/usr/bin/magpie-bun
           cp build/bun/bunshim.dylib build/deb/usr/bin/bunshim.dylib
-          chmod 755 build/deb/usr/bin/magpie build/deb/usr/bin/magpie-bun build/deb/usr/bin/bunshim.dylib
-
+          chmod 755 build/deb/usr/bin/*
           cp ios/deb/control build/deb/DEBIAN/control
           sed -i "s/^Version:.*/Version: ${{ env.VERSION }}/" build/deb/DEBIAN/control
           cp ios/deb/postinst build/deb/DEBIAN/postinst
           cp ios/deb/prerm build/deb/DEBIAN/prerm
           chmod 755 build/deb/DEBIAN/postinst build/deb/DEBIAN/prerm
-
-          echo "--- 包内容 ---"
-          find build/deb -type f | sort
           dpkg-deb -Zxz --root-owner-group -b build/deb dist/magpie-ios.deb
-          dpkg-deb -I dist/magpie-ios.deb | head -12
           ls -lh dist/magpie-ios.deb
-
       - name: Drop stale assets
         if: success()
         env:
@@ -221,16 +182,13 @@ jobs:
               "https://api.github.com/repos/$REPO/releases/assets/$id"
             echo "removed $name"
           done
-
       - name: Publish deb
         if: success()
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          set -euo pipefail
           gh release upload ios-ipa dist/magpie-ios.deb --clobber
           gh release view ios-ipa --json assets -q '.assets[].name'
-
       - uses: actions/upload-artifact@v4
         if: always()
         with:

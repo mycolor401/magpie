@@ -107,7 +107,8 @@ type model struct {
 
 	// failover: what an agent going through magpie for account failover
 	// alone, not connected, says of it (agent.FailoverSaid, #1385), or one
-	// on magpie through another app's gateway (agent.ThroughSaid)
+	// on magpie through another app's gateway (agent.ThroughSaid), or an
+	// app whose menu's agent isn't on magpie (agent.MenuNotOnSaid)
 	failover []string
 
 	page      page
@@ -213,6 +214,10 @@ func (m *model) reload() {
 		m.failover[i] = a.FailoverSaid()
 		if m.failover[i] == "" {
 			m.failover[i] = a.ThroughSaid()
+		}
+		// Paseo's Claude Code not on magpie (agent.MenuNotOn, BoYanZh on Discord)
+		if m.failover[i] == "" {
+			m.failover[i] = agent.MenuNotOnSaid(a, m.agents)
 		}
 	}
 	switch m.page {
@@ -807,7 +812,7 @@ func (m model) View() string {
 		switch m.page {
 		case pageProviders:
 			body = m.viewProviders()
-			footer = hints("↑↓", "provider", "↵", "models", "e", "key", "w", "address", "a", "add", "f", "family", "u", "list/groups only", "o", "on/off", "m", "fetch models", "t", "test", "b", "balances", "d", "remove", "1–6", "pages")
+			footer = hints("↑↓", "provider", "↵", "models", "e", "key", "w", "address", "g", "quota groups", "a", "add", "f", "family", "u", "list/groups only", "o", "on/off", "m", "fetch models", "t", "test", "b", "balances", "d", "remove", "1–6", "pages")
 		case pageGroups:
 			body = m.viewGroups()
 			footer = hints("↑↓", "group", "↵", "open", "n", "new", "o", "routing", "d", "remove", "u", "bring back", "1–6", "pages", "q", "quit")

@@ -50,8 +50,8 @@ endif
 assets-pack:
 	@go run ./build/assetpack internal/gui/assets internal/gui/assets.zip
 
-# The ConPTY a Windows release carries for Windows 10 (internal/conptypair,
-# #5205): Microsoft's, from nuget.org, checked against its pinned hashes and
+# The ConPTY a Windows release carries for Windows before 11 24H2
+# (internal/conptypair, #5205): Microsoft's, from nuget.org, checked against its pinned hashes and
 # embedded with -tags conptypair.
 conpty-pair:
 	@go run ./build/conpty
@@ -106,6 +106,7 @@ app: build-release
 icons:
 	@go run build/icon/gen.go tray internal/gui/tray.png
 	@go run build/icon/gen.go tray-flap internal/gui/trayflap
+	@go run build/icon/gen.go tray-linux internal/gui/traylinux
 	@# Windows draws an app's icon to the edges of its square: the exe's
 	@# icon group (build/windows/winres.json) and the tray's .ico
 	@for s in 16 20 24 32 40 48 64 128 256; do \

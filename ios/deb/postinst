@@ -90,6 +90,7 @@ cat > "$PLIST" <<EOF
 	<key>GroupName</key><string>mobile</string>
 	<key>RunAtLoad</key><true/>
 	<key>KeepAlive</key><true/>
+	<key>ProcessType</key><string>Interactive</string>
 	<key>ThrottleInterval</key><integer>15</integer>
 	<key>StandardOutPath</key><string>/var/mobile/Documents/magpie.log</string>
 	<key>StandardErrorPath</key><string>/var/mobile/Documents/magpie.log</string>

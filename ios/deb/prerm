@@ -1,5 +1,5 @@
 #!/bin/sh
-# dpkg 卸载前：停掉后端 daemon，别留一个指向已删二进制的服务。
+# dpkg 卸载前：停掉后端 daemon，删掉 plist 和动态 wrapper，别留指向已删二进制的服务。
 set +e
 launchctl bootout system/ai.usemagpie.gateway 2>/dev/null
 JB=""
@@ -7,4 +7,5 @@ for cand in /var/containers/Bundle/Application/.jbroot-*; do
   [ -d "$cand" ] && JB="$cand" && break
 done
 [ -n "$JB" ] && rm -f "$JB/Library/LaunchDaemons/ai.usemagpie.gateway.plist"
+rm -f /var/mobile/bin/magpie-gateway
 exit 0

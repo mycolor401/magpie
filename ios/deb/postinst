@@ -1,11 +1,13 @@
 #!/bin/sh
-# dpkg 安装后：签 app 和两个二进制、生成 launchd daemon（后端 + bun）、拉起 daemon、注册 app。
+# dpkg 安装后：签 app 和两个二进制、生成动态 wrapper + launchd daemon（后端 + bun）、拉起 daemon、注册 app。
 #
 # 关键点：
-#  - roothide 的 launchctl 会给 plist 里绝对路径加 jbroot 前缀，所以 ProgramArguments
-#    写 /usr/bin/magpie 就是 $JB/usr/bin/magpie。
-#  - MAGPIE_BUN 是环境变量的值，不会被重写，必须写真实 jbroot 路径，
-#    让 magpie 用我们改造过的 bun（带 shim），而不是自己去下 macOS 版。
+#  - /bin/sh 作为 ProgramArguments[0] 会被 roothide patchloader 自动加 jbroot 前缀（→ $JB/bin/sh）。
+#  - wrapper 脚本放 /var/mobile/bin/（真实稳定路径，不在 jbroot 内、不受越狱重启换哈希影响）；
+#    ProgramArguments[1] 不会被 patchloader 加前缀，所以必须用这个真实路径。
+#  - wrapper 每次启动动态 find 当前 jbroot 设 MAGPIE_BUN。magpie 是 CGO_ENABLED=0 纯 Go 静态二进制，
+#    execve 只认完整字面路径、不经 libroot 重定向，这样越狱重启后 jbroot 哈希变化也不会失效。
+#  - MAGPIE_WEB_KEY 等由 launchd EnvironmentVariables 提供，wrapper 继承后 exec magpie 保留。
 set +e
 
 JB=""
@@ -58,7 +60,20 @@ for bin in "$JB/usr/bin/magpie" "$JB/usr/bin/magpie-bun" "$JB/usr/bin/bunshim.dy
   fi
 done
 
-# --- launchd daemon（后端 + bun）---
+# --- 动态 wrapper（放真实稳定路径；内部 find 当前 jbroot，越狱重启换哈希也不失效）---
+GW=/var/mobile/bin/magpie-gateway
+mkdir -p /var/mobile/bin
+cat > "$GW" <<'GWEOF'
+#!/bin/sh
+JB=$(find /var/containers/Bundle/Application -maxdepth 1 -name '.jbroot-*' 2>/dev/null | head -1)
+[ -z "$JB" ] && JB=/var/jb
+export MAGPIE_BUN="$JB/usr/bin/magpie-bun"
+exec "$JB/usr/bin/magpie" web --addr 127.0.0.1:3430 --no-open
+GWEOF
+chmod 755 "$GW"
+echo "postinst: wrapper = $GW"
+
+# --- launchd daemon（/bin/sh 调动态 wrapper）---
 PLIST_DIR="$JB/Library/LaunchDaemons"
 PLIST="$PLIST_DIR/ai.usemagpie.gateway.plist"
 mkdir -p "$PLIST_DIR" /var/mobile/Documents
@@ -71,17 +86,13 @@ cat > "$PLIST" <<EOF
 	<key>Label</key><string>ai.usemagpie.gateway</string>
 	<key>ProgramArguments</key>
 	<array>
-		<string>/usr/bin/magpie</string>
-		<string>web</string>
-		<string>--addr</string>
-		<string>127.0.0.1:3430</string>
-		<string>--no-open</string>
+		<string>/bin/sh</string>
+		<string>/var/mobile/bin/magpie-gateway</string>
 	</array>
 	<key>EnvironmentVariables</key>
 	<dict>
 		<key>HOME</key><string>/var/mobile</string>
 		<key>MAGPIE_WEB_KEY</key><string>magpie-ios-gateway</string>
-		<key>MAGPIE_BUN</key><string>$JB/usr/bin/magpie-bun</string>
 		<key>PATH</key><string>/usr/bin:/bin:/usr/sbin:/sbin</string>
 		<key>NO_COLOR</key><string>1</string>
 		<key>TMPDIR</key><string>/tmp</string>

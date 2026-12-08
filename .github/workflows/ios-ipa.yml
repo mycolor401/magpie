@@ -1,16 +1,24 @@
 name: iOS app (deb)
 
-# 只申请一次 macOS runner（之前 app 和 bun 两个 job 各要一次，排两次队，
-# 曾因 "The job was not acquired by Runner of type hosted" 连续失败）。
-# 另带一步清理旧 run，免得列表越来越长。
+# 这个 workflow 只负责“真需要重编二进制”的情况：改壳（ios/host）、改 bun shim
+# （ios/bun-shim），或者手动触发。产物是一个 deb，发到 tag ios-ipa。
+#
+# 只改维护者脚本（ios/deb/postinst、prerm、control）或 Release 说明时，不要跑这个
+# —— 那些由 repack.yml 接手：拿现有 deb 重新封装，纯 ubuntu，不排队。
+#
+# 所以 paths 故意不含 ios/deb/** 和 ios/RELEASE_NOTES.md，也不含本文件自己：
+# 改 CI 配置本身不应该触发一次几十分钟的 macOS 排队。
+#
+# 只申请一次 macOS runner（app 和 bun 两个 job 合成一个）。之前两个 job 各要
+# 一次 runner，曾因 "The job was not acquired by Runner of type hosted" 连续失败。
 
 on:
   workflow_dispatch:
   push:
     branches: [ ios-ipa ]
     paths:
-      - "ios/**"
-      - ".github/workflows/ios-ipa.yml"
+      - "ios/host/**"
+      - "ios/bun-shim/**"
 
 permissions:
   contents: write
@@ -215,6 +223,14 @@ jobs:
               -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
               "https://api.github.com/repos/$REPO/releases/assets/$id"
           done
+
+      - name: Update release notes
+        if: success()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh release edit ios-ipa --notes-file ios/RELEASE_NOTES.md
 
       - name: Publish deb
         if: success()

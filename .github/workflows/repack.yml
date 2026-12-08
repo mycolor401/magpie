@@ -1,13 +1,8 @@
 name: Repack deb
 
-# 不重新编译，只重新打包：拿 Release 里现有的 magpie-ios.deb
-# （二进制已验证可用），换掉 DEBIAN 下的 postinst / prerm / control，
-# 再用 dpkg-deb 重新封装并发回 Release。
-#
-# 为什么这么做：macOS runner 连续三次拿不到
-# （The job was not acquired by Runner of type hosted），
-# 但二进制本身不需要动，只需要更新维护者脚本（/rootfs wrapper 那套）。
-# 全程 ubuntu，不排队。
+# 不重新编译，只重新打包：拿 Release 里现有的 magpie-ios.deb（二进制已验证可用），
+# 换掉 DEBIAN 下的 postinst / prerm / control，重封后发回 Release；
+# 同时用 ios/RELEASE_NOTES.md 刷新 Release 说明。全程 ubuntu，不排队。
 
 on:
   workflow_dispatch:
@@ -15,6 +10,7 @@ on:
     branches: [ ios-ipa ]
     paths:
       - "ios/deb/**"
+      - "ios/RELEASE_NOTES.md"
       - ".github/workflows/repack.yml"
 
 permissions:
@@ -53,13 +49,11 @@ jobs:
           ls -lh cur.deb
           sha256sum cur.deb
 
-      - name: Unpack and inspect
+      - name: Unpack
         run: |
           set -euo pipefail
           dpkg-deb -R cur.deb work
-          echo '--- 现有内容 ---'
           find work -type f | sort
-          echo '--- 现有 control ---'
           cat work/DEBIAN/control
 
       - name: Replace maintainer scripts
@@ -89,6 +83,16 @@ jobs:
           dpkg-deb -e dist/magpie-ios.deb extracted
           ls -l extracted
           grep -c rootfs extracted/postinst || true
+
+      - name: Update release notes
+        if: success()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh release edit ios-ipa \
+            --title "magpie iOS (越狱 deb)" \
+            --notes-file ios/RELEASE_NOTES.md
 
       - name: Upload to release
         env:

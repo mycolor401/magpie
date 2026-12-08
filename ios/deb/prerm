@@ -1,12 +1,19 @@
 #!/bin/sh
-# dpkg 卸载前：停掉后端 daemon，删掉 plist 和动态 wrapper。
-# rebuild-trigger: 2026-12-08 (verify API push triggers workflow)
+# dpkg 卸载前：停掉后端 daemon，删掉 plist 和 /rootfs 里的动态 wrapper。
+#
+# 注意：wrapper 路径必须和 postinst 里 GW=... 保持一致
+# （/rootfs/private/var/mobile/bin/magpie-gateway），
+# 写在 /var/mobile/bin 下是错的：那个路径在越狱进程里会被 libroot 重定向到
+# AppGroup/.jbroot-<hash>/var/mobile/bin，卸载后 wrapper 会残留。
 set +e
 launchctl bootout system/ai.usemagpie.gateway 2>/dev/null
+
 JB=""
 for cand in /var/containers/Bundle/Application/.jbroot-*; do
   [ -d "$cand" ] && JB="$cand" && break
 done
 [ -n "$JB" ] && rm -f "$JB/Library/LaunchDaemons/ai.usemagpie.gateway.plist"
-rm -f /var/mobile/bin/magpie-gateway
+
+rm -f /rootfs/private/var/mobile/bin/magpie-gateway
+
 exit 0

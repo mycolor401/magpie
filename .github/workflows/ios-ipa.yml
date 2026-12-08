@@ -1,5 +1,9 @@
 name: iOS app (deb)
 
+# 只申请一次 macOS runner（之前 app 和 bun 两个 job 各要一次，排两次队，
+# 曾因 "The job was not acquired by Runner of type hosted" 连续失败）。
+# 另带一步清理旧 run，免得列表越来越长。
+
 on:
   workflow_dispatch:
   push:
@@ -10,25 +14,48 @@ on:
 
 permissions:
   contents: write
+  actions: write
 
 env:
   VERSION: 1.0-${{ github.run_number }}
   STALE_ASSETS: "magpie-ios.ipa magpie-ios-arm64 magpie-ios-arm64.gz magpie-darwin-arm64 ipa-info.txt bun-ios-arm64.gz bunshim.dylib bun-setup.sh"
 
 jobs:
-  app:
-    name: app + gateway
+  build:
+    name: build (macOS，一次搞定)
     runs-on: macos-latest
-    timeout-minutes: 40
+    timeout-minutes: 50
     steps:
       - uses: actions/checkout@v4
+
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
           cache: true
+
+      - name: Prune old runs (keep newest 4 besides this one)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -o pipefail
+          keep=4
+          ids=$(gh api "repos/$REPO/actions/runs?per_page=100" \
+            --jq '.workflow_runs[] | select(.id != ${{ github.run_id }}) | .id' \
+            | tail -n +$((keep + 1)) | head -n 20)
+          n=0
+          for id in $ids; do
+            if gh api -X DELETE "repos/$REPO/actions/runs/$id" 2>/dev/null; then
+              n=$((n + 1))
+            fi
+            sleep 1
+          done
+          echo "pruned $n old run(s)"
+
       - name: Pack embedded UI assets
         run: go run ./build/assetpack internal/gui/assets internal/gui/assets.zip
-      - name: Build gateway
+
+      - name: Build gateway (darwin/arm64 -> iOS)
         run: |
           set -o pipefail
           mkdir -p build/app
@@ -48,6 +75,8 @@ jobs:
                 ;;
             esac
           done
+          file build/app/magpie
+
       - name: Build frontend host + icons
         run: |
           set -euo pipefail
@@ -65,18 +94,7 @@ jobs:
           sips -z 120 120 "$ICON" --out build/app/AppIcon60x60@2x.png >/dev/null
           sips -z 180 180 "$ICON" --out build/app/AppIcon60x60@3x.png >/dev/null
           sips -z 1024 1024 "$ICON" --out build/app/AppIcon1024.png >/dev/null
-      - uses: actions/upload-artifact@v4
-        with:
-          name: magpie-app
-          path: build/app/**
-          retention-days: 30
 
-  bun:
-    name: bun for iOS
-    runs-on: macos-latest
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v4
       - name: Download bun, retarget, fix dylib paths
         run: |
           set -o pipefail
@@ -98,6 +116,7 @@ jobs:
                 ;;
             esac
           done
+
       - name: Build bunshim.dylib
         run: |
           set -euo pipefail
@@ -105,17 +124,17 @@ jobs:
           xcrun -sdk iphoneos clang -arch arm64 -target arm64-apple-ios15.0 -isysroot "$SDK" \
             -dynamiclib -O2 -install_name @loader_path/bunshim.dylib \
             -o build/bun/bunshim.dylib ios/bun-shim/bunshim.c
+
       - name: Make shim a hard dependency
         run: |
           set -o pipefail
           python3 ios/bun-shim/add_dylib.py build/bun/bun "@loader_path/bunshim.dylib" 2>&1 | tee /tmp/add_dylib.log
-          otool -L build/bun/bun
+
       - name: Retarget JIT symbol imports to shim
         run: |
           set -o pipefail
-          # 注意：第二个参数必须是 shim 的路径（脚本要读它的导出符号表）
-          python3 ios/bun-shim/retarget_import.py build/bun/bun build/bun/bunshim.dylib \
-            2>&1 | tee /tmp/retarget.log
+          python3 ios/bun-shim/retarget_import.py build/bun/bun build/bun/bunshim.dylib 2>&1 | tee /tmp/retarget.log
+
       - name: Log to summary
         if: always()
         run: |
@@ -129,32 +148,32 @@ jobs:
             cat /tmp/retarget.log 2>/dev/null || echo missing
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
+
       - uses: actions/upload-artifact@v4
         with:
-          name: bun-for-ios
+          name: magpie-build
           path: |
-            build/bun/bun
-            build/bun/bunshim.dylib
+            build/app
+            build/bun
           retention-days: 30
 
   deb:
     name: deb
-    needs: [app, bun]
+    needs: [build]
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
+
       - uses: actions/download-artifact@v4
         with:
-          name: magpie-app
-          path: build/app
-      - uses: actions/download-artifact@v4
-        with:
-          name: bun-for-ios
-          path: build/bun
+          name: magpie-build
+          path: build
+
       - name: Assemble deb
         run: |
           set -euo pipefail
+          ls -R build/app build/bun | head -20
           APP="build/deb/Applications/magpie.app"
           mkdir -p "$APP" build/deb/usr/bin build/deb/DEBIAN dist
           cp ios/host/Info.plist "$APP/"
@@ -172,7 +191,9 @@ jobs:
           cp ios/deb/prerm build/deb/DEBIAN/prerm
           chmod 755 build/deb/DEBIAN/postinst build/deb/DEBIAN/prerm
           dpkg-deb -Zxz --root-owner-group -b build/deb dist/magpie-ios.deb
+          dpkg-deb -c dist/magpie-ios.deb | awk '{print $1, $3, $6}'
           ls -lh dist/magpie-ios.deb
+
       - name: Drop stale assets
         if: success()
         env:
@@ -194,6 +215,7 @@ jobs:
               -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
               "https://api.github.com/repos/$REPO/releases/assets/$id"
           done
+
       - name: Publish deb
         if: success()
         env:
@@ -201,6 +223,7 @@ jobs:
         run: |
           gh release upload ios-ipa dist/magpie-ios.deb --clobber
           gh release view ios-ipa --json assets -q '.assets[] | "\(.name) \(.size) \(.updatedAt)"'
+
       - uses: actions/upload-artifact@v4
         if: always()
         with:

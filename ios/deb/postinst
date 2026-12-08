@@ -3,8 +3,11 @@
 #
 # 关键点：
 #  - /bin/sh 作为 ProgramArguments[0] 会被 roothide patchloader 自动加 jbroot 前缀（→ $JB/bin/sh）。
-#  - wrapper 脚本放 /var/mobile/bin/（真实稳定路径，不在 jbroot 内、不受越狱重启换哈希影响）；
-#    ProgramArguments[1] 不会被 patchloader 加前缀，所以必须用这个真实路径。
+#  - wrapper 脚本放 /rootfs/private/var/mobile/bin/（真实 rootfs 路径，不在 jbroot 内、
+#    也不是 libroot 的 AppGroup 视图，越狱重启换 jbroot 哈希完全不受影响）；
+#    ProgramArguments[1] 不会被 patchloader 加前缀，所以必须写这个带 /rootfs 前缀的真实路径。
+#    （实测 jbroot 的 /bin/sh 能访问 /rootfs/*，而 /var/mobile 在越狱进程里会被 libroot
+#     重定向到 AppGroup/.jbroot-<hash>/var/mobile，会随重启换哈希而丢。）
 #  - wrapper 每次启动动态 find 当前 jbroot 设 MAGPIE_BUN。magpie 是 CGO_ENABLED=0 纯 Go 静态二进制，
 #    execve 只认完整字面路径、不经 libroot 重定向，这样越狱重启后 jbroot 哈希变化也不会失效。
 #  - MAGPIE_WEB_KEY 等由 launchd EnvironmentVariables 提供，wrapper 继承后 exec magpie 保留。
@@ -60,9 +63,9 @@ for bin in "$JB/usr/bin/magpie" "$JB/usr/bin/magpie-bun" "$JB/usr/bin/bunshim.dy
   fi
 done
 
-# --- 动态 wrapper（放真实稳定路径；内部 find 当前 jbroot，越狱重启换哈希也不失效）---
-GW=/var/mobile/bin/magpie-gateway
-mkdir -p /var/mobile/bin
+# --- 动态 wrapper（放真实 rootfs 路径；内部 find 当前 jbroot，越狱重启换哈希也不失效）---
+GW=/rootfs/private/var/mobile/bin/magpie-gateway
+mkdir -p /rootfs/private/var/mobile/bin
 cat > "$GW" <<'GWEOF'
 #!/bin/sh
 JB=$(find /var/containers/Bundle/Application -maxdepth 1 -name '.jbroot-*' 2>/dev/null | head -1)
@@ -87,7 +90,7 @@ cat > "$PLIST" <<EOF
 	<key>ProgramArguments</key>
 	<array>
 		<string>/bin/sh</string>
-		<string>/var/mobile/bin/magpie-gateway</string>
+		<string>/rootfs/private/var/mobile/bin/magpie-gateway</string>
 	</array>
 	<key>EnvironmentVariables</key>
 	<dict>

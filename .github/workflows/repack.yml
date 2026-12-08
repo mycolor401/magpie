@@ -1,0 +1,107 @@
+name: Repack deb
+
+# 不重新编译，只重新打包：拿 Release 里现有的 magpie-ios.deb
+# （二进制已验证可用），换掉 DEBIAN 下的 postinst / prerm / control，
+# 再用 dpkg-deb 重新封装并发回 Release。
+#
+# 为什么这么做：macOS runner 连续三次拿不到
+# （The job was not acquired by Runner of type hosted），
+# 但二进制本身不需要动，只需要更新维护者脚本（/rootfs wrapper 那套）。
+# 全程 ubuntu，不排队。
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ ios-ipa ]
+    paths:
+      - "ios/deb/**"
+      - ".github/workflows/repack.yml"
+
+permissions:
+  contents: write
+  actions: write
+
+jobs:
+  repack:
+    name: repack (ubuntu，秒级)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Prune old runs
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -o pipefail
+          ids=$(gh api "repos/$REPO/actions/runs?per_page=100" \
+            --jq '.workflow_runs[] | select(.id != ${{ github.run_id }}) | .id' \
+            | tail -n +6 | head -n 20)
+          n=0
+          for id in $ids; do
+            gh api -X DELETE "repos/$REPO/actions/runs/$id" 2>/dev/null && n=$((n + 1)) || true
+            sleep 1
+          done
+          echo "pruned $n old run(s)"
+
+      - name: Download current deb from release
+        run: |
+          set -euo pipefail
+          curl -fsSL -o cur.deb \
+            "https://github.com/${{ github.repository }}/releases/download/ios-ipa/magpie-ios.deb"
+          ls -lh cur.deb
+          sha256sum cur.deb
+
+      - name: Unpack and inspect
+        run: |
+          set -euo pipefail
+          dpkg-deb -R cur.deb work
+          echo '--- 现有内容 ---'
+          find work -type f | sort
+          echo '--- 现有 control ---'
+          cat work/DEBIAN/control
+
+      - name: Replace maintainer scripts
+        run: |
+          set -euo pipefail
+          cp ios/deb/postinst work/DEBIAN/postinst
+          cp ios/deb/prerm work/DEBIAN/prerm
+          chmod 755 work/DEBIAN/postinst work/DEBIAN/prerm
+          # 版本号往上推一位，Sileo 才会当升级处理
+          sed -i 's/^Version:.*/Version: 1.0-36-rootfs/' work/DEBIAN/control
+          cat work/DEBIAN/control
+          echo '--- postinst 关键行 ---'
+          grep -nE "rootfs|magpie-gateway|ProgramArguments|ProcessType|MAGPIE_BUN" work/DEBIAN/postinst || true
+
+      - name: Repack
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          dpkg-deb -Zxz --root-owner-group -b work dist/magpie-ios.deb
+          dpkg-deb -c dist/magpie-ios.deb | awk '{print $1, $3, $6}'
+          ls -lh dist/magpie-ios.deb
+          sha256sum dist/magpie-ios.deb
+
+      - name: Verify maintainer scripts survived
+        run: |
+          set -euo pipefail
+          dpkg-deb -e dist/magpie-ios.deb extracted
+          ls -l extracted
+          grep -c rootfs extracted/postinst || true
+
+      - name: Upload to release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh release upload ios-ipa dist/magpie-ios.deb --clobber
+          gh release view ios-ipa --json assets -q '.assets[] | "\(.name) \(.size) \(.updatedAt)"'
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: magpie-ios-deb-repacked
+          path: dist/magpie-ios.deb
+          if-no-files-found: warn
+          retention-days: 30

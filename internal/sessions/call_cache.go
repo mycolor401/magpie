@@ -7,7 +7,6 @@ package sessions
 import (
 	"bytes"
 	"encoding/binary"
-	"encoding/gob"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -331,7 +330,11 @@ func callLock(path string) *sync.Mutex {
 	return &callIO[h.Sum32()%uint32(len(callIO))]
 }
 
-func readCalls(f file) *callFile {
+func readCalls(f file) *callFile { return readCallsFor(f, false) }
+
+// readCallsFor is readCalls for a caller that keeps the result in the row
+// cache (source false) or, as ReadCallSource does, only as a continuation.
+func readCallsFor(f file, source bool) *callFile {
 	lock := callLock(f.path)
 	lock.Lock()
 	defer lock.Unlock()
@@ -344,7 +347,7 @@ func readCalls(f file) *callFile {
 		owned = true
 	}
 	if old != nil && old.Size == f.size && old.Mod == f.mod.UnixNano() {
-		if owned {
+		if owned && windowMayStay(old, source) {
 			// a Claude session's calls a parse read along (callsRide) left
 			// their window on disk, not here
 			old = withCallRevisions(old)
@@ -813,13 +816,6 @@ func loadKept(f file) *callFile {
 // holds no more than framePatches, so a kept one is at most ~1 MB.
 var framePatchBufs = sync.Pool{New: func() any { return new([]callPatch) }}
 
-// frameBytes holds one frame's bytes as writeCalls writes it, for the
-// next frame and the next write: a write was held whole before any of it
-// went to the file, grown by doublings to its size (~120 MB of a first
-// start's writes, and a 52k-call session held 8 MB at once), where one
-// frame is at most ~1 MB.
-var frameBytes = sync.Pool{New: func() any { return new(bytes.Buffer) }}
-
 func writeCalls(st *callFile, start int, appendOnly bool) {
 	dir := callCacheDir()
 	if os.MkdirAll(dir, 0700) != nil {
@@ -855,13 +851,8 @@ func writeCalls(st *callFile, start int, appendOnly bool) {
 // changed, to out as frames, and says whether every frame was written.
 func encodeCalls(out io.Writer, st *callFile, start int) bool {
 	state := diskCallState(st)
-	data := frameBytes.Get().(*bytes.Buffer)
-	defer func() {
-		if data.Cap() <= 4<<20 {
-			data.Reset()
-			frameBytes.Put(data)
-		}
-	}()
+	bp := getBinBuf()
+	defer putBinBuf(bp)
 	var frame callFrame
 	var dict map[string]uint32
 	var header [8]byte
@@ -869,13 +860,13 @@ func encodeCalls(out io.Writer, st *callFile, start int) bool {
 	// flush writes the frame to out, its header in front
 	flush := func(more bool) {
 		frame.More = more
-		data.Reset()
-		data.Write(header[:])
-		if gob.NewEncoder(data).Encode(frame) != nil {
+		b := append((*bp)[:0], header[:]...)
+		b, encOK := appendCallFrameBin(b, &frame)
+		if !encOK {
 			ok = false
 			return
 		}
-		b := data.Bytes()
+		*bp = b
 		binary.LittleEndian.PutUint32(b, uint32(len(b)-len(header)))
 		binary.LittleEndian.PutUint32(b[4:], crc32.ChecksumIEEE(b[len(header):]))
 		if _, err := out.Write(b); err != nil {

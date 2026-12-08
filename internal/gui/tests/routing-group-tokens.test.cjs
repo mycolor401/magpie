@@ -27,6 +27,7 @@ const fs = require("node:fs/promises");
 const path = require("node:path");
 const { test } = require("node:test");
 const { chromium, webkit } = require("playwright");
+const { recordNavigationErrors } = require("./reader.cjs");
 
 const assets = path.resolve(process.env.MAGPIE_ASSETS || path.join(__dirname, "../assets"));
 const now = Date.now();
@@ -125,7 +126,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
           page.setDefaultTimeout(5000);
           page.setDefaultNavigationTimeout(60000);
           const errors = [];
-          page.on("pageerror", (e) => errors.push(e.message));
+          recordNavigationErrors(page, engine, errors);
           await page.route("**/*", serve(lang, quotaLeft));
           await page.goto("http://magpie.test/?view=groups");
           const line = page.locator('#view-groups .rt-group[data-id="g"] .rt-gtok');
@@ -191,7 +192,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
           page.setDefaultTimeout(5000);
           page.setDefaultNavigationTimeout(60000);
           const errors = [];
-          page.on("pageerror", (e) => errors.push(e.message));
+          recordNavigationErrors(page, engine, errors);
           await page.route("**/*", serve(lang, true, chen));
           await page.goto("http://magpie.test/?view=groups");
           const line = (id) => page.locator(`#view-groups .rt-group[data-id="${id}"] .rt-gtok`);
@@ -308,7 +309,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
           page.setDefaultTimeout(5000);
           page.setDefaultNavigationTimeout(60000);
           const errors = [];
-          page.on("pageerror", (e) => errors.push(e.message));
+          recordNavigationErrors(page, engine, errors);
           await page.route("**/*", serve(lang, true, pct));
           await page.goto("http://magpie.test/?view=groups");
           const line = page.locator('#view-groups .rt-group[data-id="pct"] .rt-gtok');
@@ -391,7 +392,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
           page.setDefaultTimeout(5000);
           page.setDefaultNavigationTimeout(60000);
           const errors = [];
-          page.on("pageerror", (e) => errors.push(e.message));
+          recordNavigationErrors(page, engine, errors);
           await page.route("**/*", serve(lang, true, extraFx));
           await page.goto("http://magpie.test/?view=groups");
           const line = page.locator('#view-groups .rt-group[data-id="m4"] .rt-gtok');
@@ -457,7 +458,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
           page.setDefaultTimeout(5000);
           page.setDefaultNavigationTimeout(60000);
           const errors = [];
-          page.on("pageerror", (e) => errors.push(e.message));
+          recordNavigationErrors(page, engine, errors);
           await page.route("**/*", serve(lang, true, averageFx));
           await page.goto("http://magpie.test/?view=groups");
           const line = (id) => page.locator(`#view-groups .rt-group[data-id="${id}"] .rt-gtok`);
@@ -484,6 +485,306 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
           const over = await page.evaluate(() => document.documentElement.scrollWidth - innerWidth);
           assert.ok(over <= 1, `${lang} at ${width}: ${over}px past`);
           if (process.env.ARTIFACT_DIR) await page.locator("#view-groups").screenshot({ path: path.join(process.env.ARTIFACT_DIR, `group-tokens-average-${engine}-${lang}-${width}.png`) });
+          assert.deepEqual(errors, []);
+        } finally {
+          await ctx.close();
+        }
+      });
+    }
+  });
+}
+
+// chen on Discord (v0.1.5805), checking the Tokens row against its own
+// numbers. Command Code's three cards were told by their Credits, 2.7M
+// of 11M left, while every card's Weekly was used up, and routing stops
+// an account when any of its windows runs out (Allowance.Full);
+// OpenCode was told by its Month, 4.1M of 6.9M, while its 7 days had
+// 1.7M of 3.5M. Each account is now told by its window of a day or
+// longer with the fewest tokens left, and the hover says so. A group
+// priced at the provider's average said "what glm-5.3 cost at API
+// prices"; the readings, since when and r² the fit stands on weren't
+// said; and the vendor's own credits weren't beside the dollars. These
+// are chen's cards as /api/usage/quotas gave them (anon-data.json),
+// every time moved by the same amount so they stand where they stood
+// against the read, and its groups' costs as /api/usage/groups gave
+// them.
+const CCP = "commandcode-plan", OCG = "opencode-go";
+const chenCards = [
+  { provider: CCP, name: "Command Code", plan: "Go", user: "卡A", readAt: "2026-12-06T14:16:35.757+08:00", windows: [
+    { name: "5 hours", used: 0, holdsWhy: "low", period: 18000, heldBy: "Weekly" },
+    { name: "Credits", used: 60.591797740000004, resetsAt: "2026-12-25T14:22:57Z", display: "6.06 / 10.00 credits", amount: 6.06, limit: 10, unit: "credits", holdsWhy: "span", spendWhy: "few" },
+    { name: "Weekly", used: 100, resetsAt: "2026-12-09T08:25:14.392Z", holdsWhy: "none", startsAt: "2026-12-02T08:25:14.392Z", period: 604800 }] },
+  { provider: CCP, name: "Command Code", plan: "Go", user: "卡B", readAt: "2026-12-06T14:16:35.506+08:00", windows: [
+    { name: "5 hours", used: 0, holdsWhy: "low", period: 18000, heldBy: "Weekly" },
+    { name: "Credits", used: 60.591797740000004, resetsAt: "2026-12-25T14:22:57Z", display: "6.06 / 10.00 credits", amount: 6.06, limit: 10, unit: "credits", holdsWhy: "span",
+      spend: { cost: 6.207050281151225, perM: 0.9324208839042815, used: 60.11, readings: 59, calls: 626, r2: 0.996, sure: "high", since: "2026-12-02T08:44:08Z" } },
+    { name: "Weekly", used: 100, resetsAt: "2026-12-09T08:25:14.392Z", startsAt: "2026-12-02T08:25:14.392Z", period: 604800,
+      holds: { tokens: 4048415, cost: 3.740488082000001, priced: true, used: 100, routed: { calls: 631, tokens: 4048415, cacheRead: 54455268, cost: 3.740488082000001 }, since: "2026-12-02T08:25:14.392Z" } }] },
+  { provider: CCP, name: "Command Code", plan: "Go", user: "卡C", readAt: "2026-12-06T14:16:35.712+08:00", windows: [
+    { name: "5 hours", used: 0, holdsWhy: "low", period: 18000, heldBy: "Weekly" },
+    { name: "Credits", used: 89.09320421800001, resetsAt: "2026-12-06T10:34:46Z", display: "8.91 / 10.00 credits", amount: 8.91, limit: 10, unit: "credits", holdsWhy: "span", heldBy: "Weekly",
+      spend: { cost: 6.681277052391802, perM: 0.620901433072243, used: 43.89999999999999, outside: 0.6799999999999997, readings: 83, calls: 698, r2: 0.986, sure: "high", since: "2026-12-03T01:03:26Z" } },
+    { name: "Weekly", used: 100, resetsAt: "2026-12-08T07:59:22.636Z", startsAt: "2026-12-01T07:59:22.636Z", period: 604800,
+      holds: { tokens: 4723907, cost: 2.933080626000002, priced: true, used: 100, routed: { calls: 698, tokens: 4723907, cacheRead: 64679584, cost: 2.933080626000002 }, since: "2026-12-03T01:03:26Z" } }] },
+  { provider: OCG, name: "Opencode", user: "", readAt: "2026-12-06T14:17:16.878+08:00", windows: [
+    { name: "5 hours", used: 0, spendWhy: "short", period: 18000 },
+    { name: "7 days", used: 53, resetsAt: "2026-12-07T00:00:00Z", startsAt: "2026-11-30T00:00:00Z", period: 604800,
+      spend: { cost: 7.623970638297872, perM: 2.29415957918136, used: 47, outside: 3, readings: 12, calls: 206, r2: 1, sure: "high", since: "2026-12-04T07:11:49Z" } },
+    { name: "Month", used: 40, resetsAt: "2026-12-23T17:42:57Z", startsAt: "2026-11-23T17:42:57Z", period: 2592000,
+      spend: { cost: 14.818094999999998, perM: 2.2648553685242687, used: 26, outside: 1, readings: 13, calls: 236, r2: 0.999, sure: "high", since: "2026-12-04T06:56:40Z" } }] },
+];
+// chenAt: a time of chen's as it stands against now, the read now
+const chenRead = Date.parse("2026-12-06T14:17:16.878+08:00");
+const chenAt = (s) => iso(now + Date.parse(s) - chenRead);
+const moved = (x) => (Array.isArray(x) ? x.map(moved) : x && typeof x === "object"
+  ? Object.fromEntries(Object.entries(x).map(([k, v]) => [k, ["readAt", "resetsAt", "startsAt", "since"].includes(k) ? chenAt(v) : moved(v)])) : x);
+const chenModels = [{ id: `${CCP}/minimax/minimax-m4`, name: "MiniMax M4", providerName: "Command Code", icon: "generic" },
+  { id: `${OCG}/minimax-m4`, name: "MiniMax M4", providerName: "Opencode", icon: "generic" },
+  { id: `${CCP}/zai-org/GLM-5.3`, name: "GLM-5.3", providerName: "Command Code", icon: "generic" },
+  { id: `${OCG}/glm-5.3`, name: "GLM-5.3", providerName: "Opencode", icon: "generic" }];
+const chenGroup = (id, ms) => ({ id, name: id, members: ms, ready: true,
+  memberInfo: ms.map((m) => ({ id: m, ready: true, provider: m.split("/")[0], name: m.startsWith(CCP) ? "Command Code" : "Opencode" })) });
+const chenFx = (cards) => ({
+  quotas: moved(cards), models: chenModels,
+  groups: [chenGroup("minimax-m4-cc", [`${CCP}/minimax/minimax-m4`, `${OCG}/minimax-m4`]), chenGroup("auto-glm-5-3", [`${CCP}/zai-org/GLM-5.3`, `${OCG}/glm-5.3`])],
+  tokens: { days: tokens.days, groups: {}, rates: {}, costs: {
+    "minimax-m4-cc": { [CCP]: { perM: 1.1730155401137081, models: ["minimax/minimax-m4"], byUse: true, calls: 456, fit: true }, [OCG]: { perM: 2.1596520257468814, models: ["minimax-m4"], byUse: true, calls: 234, fit: true } },
+    "auto-glm-5-3": { [CCP]: { perM: 0.3123277959888846, models: ["zai-org/GLM-5.3"], byUse: false, calls: 6496, average: true }, [OCG]: { perM: 0.3764349416040042, models: ["glm-5.3"], byUse: false, calls: 5402, average: true } } } },
+});
+// the day after, as it would be: 卡B's Weekly started again, so its
+// Credits are what hold it
+const chenAfter = chenFx([{ ...chenCards[1], windows: [chenCards[1].windows[0], chenCards[1].windows[1],
+  { name: "Weekly", used: 0, holdsWhy: "low", resetsAt: "2026-12-16T08:25:14.392Z", startsAt: "2026-12-09T08:25:14.392Z", period: 604800 }] }]);
+
+for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium", "webkit"])) {
+  test(`${engine}: each account is told by its window with the fewest tokens left, said with how sure, the vendor's own count and an average price as such`, async (t) => {
+    const browser = await (engine === "webkit" ? webkit.launch() : chromium.launch({ channel: "chromium" }));
+    t.after(() => browser.close());
+    for (const lang of ["en", "zh", "zh-TW", "ja", "de"]) for (const width of [1100, 420]) {
+      await t.test(`${lang} at ${width}px`, async () => {
+        const ctx = await browser.newContext({ viewport: { width, height: 900 }, reducedMotion: "reduce" });
+        try {
+          const page = await ctx.newPage();
+          page.setDefaultTimeout(5000);
+          page.setDefaultNavigationTimeout(60000);
+          const errors = [];
+          recordNavigationErrors(page, engine, errors);
+          const open = async (fx) => {
+            await page.unrouteAll();
+            await page.route("**/*", serve(lang, true, fx));
+            await page.goto("http://magpie.test/?view=groups");
+          };
+          const line = (id) => page.locator(`#view-groups .rt-group[data-id="${id}"] .rt-gtok`);
+          const say = (key, vars) => page.evaluate(([k, v]) => t(k, v), [key, vars]);
+          const n = (x) => page.evaluate((x) => fmtN(x), x);
+          const usd = (v) => page.evaluate((v) => { const y = costInYuan(), x = y ? v * fx.rate : v; return (y ? "¥" : "$") + (x >= 1 ? x.toFixed(2) : x.toFixed(3)); }, v);
+          const when = (s) => page.evaluate((ms) => dateFmt({ month: "short", day: "numeric", hour: "2-digit", minute: "2-digit", ...hourClock() }).format(new Date(ms)), Date.parse(chenAt(s)));
+          const shows = async (id, want) => page.waitForFunction(([id, a]) => document.querySelector(`#view-groups .rt-group[data-id="${id}"] .rt-gtok .say`)?.textContent.startsWith(a), [id, want], { timeout: boot })
+            .catch(async () => assert.fail(`${lang}: ${id} "${await line(id).locator(".say").textContent().catch(() => "")}" wants "${want}"`));
+          const fits = async (id) => {
+            const fit = await line(id).evaluate((l) => { const c = l.closest(".rt-group").getBoundingClientRect(), r = l.getBoundingClientRect();
+              return { inside: r.left >= c.left - 0.5 && r.right <= c.right + 0.5, cut: l.querySelector(".say").scrollWidth > l.querySelector(".say").clientWidth + 1 }; });
+            assert.ok(fit.inside, `${lang} at ${width}: ${id}'s line inside its card`);
+            assert.ok(!fit.cut, `${lang} at ${width}: ${id}'s figure isn't cut`);
+          };
+
+          await open(chenFx(chenCards));
+          await line("minimax-m4-cc").waitFor({ timeout: boot });
+          // OpenCode by its 7 days, 7.62 at 2.16 a million: 1,659,187 of
+          // 3,530,185; 卡B and 卡C by their Weekly, used up: none of
+          // 4,048,415 and 4,723,907; 卡A, Weekly used up and no figure, out
+          await shows("minimax-m4-cc", await say("≈ {n} / {whole} left", { n: await n(1659187), whole: await n(3530185 + 4048415 + 4723907) }));
+          const text = await line("minimax-m4-cc").locator(".say").textContent();
+          assert.ok(text.includes(await say("{n}/{total} accounts", { n: 3, total: 4 })), `${lang}: "${text}" says 3 of 4 accounts`);
+          const tip = await line("minimax-m4-cc").getAttribute("title");
+          for (const [rule, vars] of [
+            ["Each account is counted by its window with the fewest tokens left, of those a day or longer: routing stops it when any runs out.", {}],
+            ["≈ {n} of {whole} tokens left", { n: await n(1659187), whole: await n(3530185) }],
+            ["≈ {n} of {whole} tokens left", { n: await n(0), whole: await n(4048415 + 4723907) }],
+            ["at ≈ {n} per 1M tokens, what {models} cost at API prices", { n: await usd(2.1596520257468814), models: "minimax-m4" }],
+            ["from {n} readings since {when}, r² {r2}", { n: 12, when: await when("2026-12-04T07:11:49Z"), r2: "1.000" }],
+            ["from {n} calls since {when}", { n: 631 + 698, when: await when("2026-12-02T08:25:14.392Z") }],
+          ]) {
+            const how = await say(rule, vars);
+            assert.ok(tip.includes(how), `${lang}: the hover says "${how}":\n${tip}`);
+          }
+          // and why its Weekly has no figure, beside its being used up
+          const [spent, why] = await page.evaluate(() => [shortWindow("Weekly") + " " + t("used up"), t("magpie sent nothing through it in this window")]);
+          const lineA = tip.split("\n").find((l) => l.includes("卡A: ")) || "";
+          assert.ok(lineA.includes("卡A: " + spent) && lineA.endsWith(" · " + why), `${lang}: 卡A out, its Weekly used up, and why:\n${tip}`);
+          assert.ok(!tip.includes(await n(4116801)) && !tip.includes(await n(6861335)), `${lang}: not OpenCode's Month:\n${tip}`);
+          assert.ok(!tip.includes(await n(2705708)), `${lang}: not Command Code's Credits:\n${tip}`);
+          await fits("minimax-m4-cc");
+
+          // auto-glm-5-3: no call of glm-5.3 priced on OpenCode, its 5,402 calls' average
+          const avg = await line("auto-glm-5-3").getAttribute("title");
+          const said = await say("at ≈ {n} per 1M tokens, what every call here cost together at API prices, as no call of {models} was priced here ({calls} calls)", { n: await usd(0.3764349416040042), models: "glm-5.3", calls: 5402 });
+          assert.ok(avg.includes(said), `${lang}: the average said as such, "${said}":\n${avg}`);
+          assert.ok(!avg.includes(await say("at ≈ {n} per 1M tokens, what {models} cost at API prices", { n: await usd(0.3764349416040042), models: "glm-5.3" })), `${lang}: not glm-5.3's own price:\n${avg}`);
+          await fits("auto-glm-5-3");
+          const over = await page.evaluate(() => document.documentElement.scrollWidth - innerWidth);
+          assert.ok(over <= 1, `${lang} at ${width}: ${over}px past`);
+          if (process.env.ARTIFACT_DIR) await page.locator('#view-groups .rt-group[data-id="minimax-m4-cc"]').screenshot({ path: path.join(process.env.ARTIFACT_DIR, `group-tokens-chen5805-${engine}-${lang}-${width}.png`) });
+
+          // the day after: 卡B by its Credits, 6.21 at 1.17 a million,
+          // 5,291,533 whole and 39.4% left, its vendor's 3.94 of 10 credits beside
+          await open(chenAfter);
+          await shows("minimax-m4-cc", await say("≈ {n} / {whole} left", { n: await n(2084864), whole: await n(5291533) }));
+          const after = await line("minimax-m4-cc").getAttribute("title");
+          const count = await page.evaluate(() => countFormat.format(3.94) + " / " + countFormat.format(10) + " " + t("credits"));
+          for (const [rule, vars] of [
+            ["{count} left by its vendor's own count. The dollars are magpie's calls at API prices, not a price of its credits.", { count }],
+            ["from {n} readings since {when}, r² {r2}", { n: 59, when: await when("2026-12-02T08:44:08Z"), r2: "0.996" }],
+          ]) {
+            const how = await say(rule, vars);
+            assert.ok(after.includes(how), `${lang}: the hover says "${how}":\n${after}`);
+          }
+          await fits("minimax-m4-cc");
+          assert.deepEqual(errors, []);
+        } finally {
+          await ctx.close();
+        }
+      });
+    }
+  });
+}
+
+// chen on Discord (v0.1.5847): Meoo's four accounts, each "积分用量"
+// window used up (0 / 22,795 credits, no reset; a daily login grants
+// more), said only "积分用量 used up", which read as why none was
+// reckoned. An account whose window is used up and has a whole reckoned
+// is counted with none left; one with no whole says why beside its
+// being used up.
+const MEOO = "meoo";
+const meooCard = (user, w) => ({ provider: MEOO, name: "Meoo", user, readAt: iso(now),
+  windows: [{ name: "积分用量", used: 100, display: "22,795 / 22,795 积分", amount: 22795, limit: 22795, unit: "积分", ...w }] });
+const meoo = {
+  quotas: [meooCard("m1@example.com", { spendWhy: "few" }), meooCard("m2@example.com", { spendWhy: "still" }), meooCard("m3@example.com", {}),
+    meooCard("m4@example.com", { spend: { cost: 4.5, perM: 1.5, used: 100, readings: 40, calls: 300, r2: 0.99, sure: "measured", since: iso(now - 6 * 864e5) } })],
+  models: [{ id: `${MEOO}/qwen3-coder`, name: "Qwen3 Coder", providerName: "Meoo", icon: "generic" }],
+  groups: [{ id: "meoo", name: "meoo", members: [`${MEOO}/qwen3-coder`], ready: true, memberInfo: [{ id: `${MEOO}/qwen3-coder`, ready: true, provider: MEOO, name: "Meoo" }] }],
+  tokens: { days: tokens.days, groups: {}, rates: {}, costs: { meoo: { [MEOO]: { perM: 1.5, models: ["qwen3-coder"], byUse: true, calls: 300, fit: true } } } },
+};
+
+for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium", "webkit"])) {
+  test(`${engine}: a used-up window counts at none left when its whole is reckoned, and says why when it isn't`, async (t) => {
+    const browser = await (engine === "webkit" ? webkit.launch() : chromium.launch({ channel: "chromium" }));
+    t.after(() => browser.close());
+    for (const lang of ["en", "zh", "zh-TW", "ja", "de"]) for (const width of [1100, 420]) {
+      await t.test(`${lang} at ${width}px`, async () => {
+        const ctx = await browser.newContext({ viewport: { width, height: 900 }, reducedMotion: "reduce" });
+        try {
+          const page = await ctx.newPage();
+          page.setDefaultTimeout(5000);
+          page.setDefaultNavigationTimeout(60000);
+          const errors = [];
+          recordNavigationErrors(page, engine, errors);
+          await page.route("**/*", serve(lang, true, meoo));
+          await page.goto("http://magpie.test/?view=groups");
+          const line = page.locator('#view-groups .rt-group[data-id="meoo"] .rt-gtok');
+          await line.waitFor({ timeout: boot });
+          const say = (key, vars) => page.evaluate(([k, v]) => t(k, v), [key, vars]);
+          const n = (x) => page.evaluate((x) => fmtN(x), x);
+          // m4: $4.50 whole at $1.50 a million, 3M, none left
+          const want = await say("≈ {n} / {whole} left", { n: await n(0), whole: await n(3e6) });
+          await page.waitForFunction((a) => document.querySelector('#view-groups .rt-group[data-id="meoo"] .rt-gtok .say')?.textContent.startsWith(a), want, { timeout: boot })
+            .catch(async () => assert.fail(`${lang}: "${await line.locator(".say").textContent().catch(() => "")}" wants "${want}"`));
+          const text = await line.locator(".say").textContent();
+          assert.ok(text.includes(await say("{n}/{total} accounts", { n: 1, total: 4 })), `${lang}: "${text}" says 1 of 4 accounts`);
+          const tip = await line.getAttribute("title");
+          const spent = await page.evaluate(() => shortWindow("积分用量") + " " + t("used up") + " · ");
+          for (const [user, why] of [["m1@example.com", "too few readings of its share used to reckon from"], ["m2@example.com", "its share used has moved too little to reckon from"], ["m3@example.com", "not reckoned yet"]]) {
+            const said = user + ": " + spent + (await say(why));
+            assert.ok(tip.includes(said), `${lang}: the hover says "${said}":\n${tip}`);
+          }
+          const fit = await line.evaluate((l) => { const c = l.closest(".rt-group").getBoundingClientRect(), r = l.getBoundingClientRect();
+            return { inside: r.left >= c.left - 0.5 && r.right <= c.right + 0.5, cut: l.querySelector(".say").scrollWidth > l.querySelector(".say").clientWidth + 1 }; });
+          assert.ok(fit.inside && !fit.cut, `${lang} at ${width}: the line fits`);
+          if (process.env.ARTIFACT_DIR) await page.locator('#view-groups .rt-group[data-id="meoo"]').screenshot({ path: path.join(process.env.ARTIFACT_DIR, `group-tokens-meoo-${engine}-${lang}-${width}.png`) });
+          assert.deepEqual(errors, []);
+        } finally {
+          await ctx.close();
+        }
+      });
+    }
+  });
+}
+
+// chen on Discord (v0.1.5874): four Meoo accounts said "not reckoned
+// yet" for good. Each card tells a balance, "0 积分", which is its
+// 积分用量 window's own left told again, and magpie left every card with
+// a balance out of its reckoning without a word. Now it reckons them and
+// they say what stands in the way, and an account that still can't be
+// reckoned says why, whatever the reason: a balance of its own beside
+// its windows (Codex's credits), another magpie's account, a model
+// family's window, a window whose using up doesn't stop the account, a
+// key that names no account beside another. "not reckoned yet" is left
+// for a card magpie hasn't reckoned at all.
+const chenMeoo = { provider: MEOO, name: "Meoo", plan: "个人版", user: "m1@example.com",
+  windows: [{ name: "积分用量", used: 100, display: "5,533 / 5,533 积分", amount: 5533, limit: 5533, unit: "积分", trayKind: "name:积分用量", holdsWhy: "clock", spendWhy: "few" },
+    { name: "每日登录", used: 0, display: "500 积分/日", text: true, aside: true }],
+  balance: "0 积分", readAt: "2026-12-07T14:00:09.701499223+08:00", lastServedAt: "2026-12-01T11:49:42.885127085Z" };
+const whyFx = {
+  quotas: [acct, chenMeoo,
+    { provider: AC, name: names[AC], user: "b@example.com", plan: "Plus", readAt: iso(now), balance: "12 credits",
+      windows: [{ name: "Weekly", used: 30, resetsAt: iso(now + 3 * 864e5), holdsWhy: "balance", spendWhy: "balance" }] },
+    { provider: "office/zai", name: "Z.ai · Office", user: "r@example.com", from: "Office", plan: "Pro", readAt: iso(now),
+      windows: [{ name: "Weekly", used: 30, resetsAt: iso(now + 3 * 864e5) }] },
+    { provider: "agy", name: "Antigravity", user: "g@example.com", plan: "Pro", readAt: iso(now),
+      windows: [{ name: "Gemini 3.1 Pro", family: "Gemini", used: 30, resetsAt: iso(now + 3 * 864e5) }, { name: "Gemini 3 Flash", family: "Gemini", used: 20, resetsAt: iso(now + 3 * 864e5) }] },
+    { provider: "cp", name: "Completions", user: "cp@example.com", plan: "Pro", readAt: iso(now),
+      windows: [{ name: "Monthly", used: 30, resetsAt: iso(now + 20 * 864e5), aside: true }] },
+    { provider: "kk", name: "Key one", user: "", plan: "Pro", readAt: iso(now), windows: [{ name: "Monthly", used: 30, resetsAt: iso(now + 20 * 864e5) }] },
+    { provider: "kk", name: "Key two", user: "", plan: "Pro", readAt: iso(now), windows: [{ name: "Monthly", used: 30, resetsAt: iso(now + 20 * 864e5) }] }],
+  models: [AC, MEOO, "office", "agy", "cp", "kk"].map((p) => ({ id: `${p}/glm-5`, name: "GLM-5", providerName: p, icon: "generic" })),
+  groups: [{ id: "why", name: "Why", members: [AC, MEOO, "office", "agy", "cp", "kk"].map((p) => `${p}/glm-5`), ready: true,
+    memberInfo: [AC, MEOO, "office", "agy", "cp", "kk"].map((p) => ({ id: `${p}/glm-5`, ready: true, provider: p, name: p, ...(p === "office" ? { cards: "office/zai" } : {}) })) }],
+  tokens: { days: tokens.days, groups: {}, rates: {}, costs: {} },
+};
+
+for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium", "webkit"])) {
+  test(`${engine}: every account the Tokens row leaves out says why, a card with a balance too`, async (t) => {
+    const browser = await (engine === "webkit" ? webkit.launch() : chromium.launch({ channel: "chromium" }));
+    t.after(() => browser.close());
+    for (const lang of ["en", "zh", "zh-TW", "ja", "de"]) for (const width of [1100, 420]) {
+      await t.test(`${lang} at ${width}px`, async () => {
+        const ctx = await browser.newContext({ viewport: { width, height: 900 }, reducedMotion: "reduce" });
+        try {
+          const page = await ctx.newPage();
+          page.setDefaultTimeout(5000);
+          page.setDefaultNavigationTimeout(60000);
+          const errors = [];
+          recordNavigationErrors(page, engine, errors);
+          await page.route("**/*", serve(lang, true, whyFx));
+          await page.goto("http://magpie.test/?view=groups");
+          const line = page.locator('#view-groups .rt-group[data-id="why"] .rt-gtok');
+          await line.waitFor({ timeout: boot });
+          const say = (key, vars) => page.evaluate(([k, v]) => t(k, v), [key, vars]);
+          await page.waitForFunction(() => document.querySelector('#view-groups .rt-group[data-id="why"] .rt-gtok')?.title.includes("cp@example.com"), null, { timeout: boot })
+            .catch(async () => assert.fail(`${lang}: no reasons yet:\n${await line.getAttribute("title")}`));
+          const tip = await line.getAttribute("title");
+          const spent = await page.evaluate(() => shortWindow("积分用量") + " " + t("used up") + " · ");
+          for (const [who, why] of [
+            ["m1@example.com: " + spent, "too few readings of its share used to reckon from"],
+            ["b@example.com: ", "its calls may have been paid from its balance"],
+            ["r@example.com: ", "its calls go through another magpie, whose log this one doesn't have"],
+            ["g@example.com: ", "its window counts only some models' calls"],
+            ["cp@example.com: ", "using its window up doesn't stop the account"],
+            ["Key one: ", "it names no account, so which of its provider's calls are its own isn't known"],
+            ["Key two: ", "it names no account, so which of its provider's calls are its own isn't known"],
+          ]) {
+            const said = who + await say(why);
+            assert.ok(tip.includes(said), `${lang}: the hover says "${said}":\n${tip}`);
+          }
+          // the account lines, under each provider's: none says "not reckoned yet"
+          const nr = await say("not reckoned yet"), vague = tip.split("\n").filter((l) => /^\s+\S/.test(l) && l.trim().endsWith(nr));
+          assert.deepEqual(vague, [], `${lang}: no account left at "not reckoned yet":\n${tip}`);
+          const fit = await line.evaluate((l) => { const c = l.closest(".rt-group").getBoundingClientRect(), r = l.getBoundingClientRect();
+            return { inside: r.left >= c.left - 0.5 && r.right <= c.right + 0.5, cut: l.querySelector(".say").scrollWidth > l.querySelector(".say").clientWidth + 1 }; });
+          assert.ok(fit.inside && !fit.cut, `${lang} at ${width}: the line fits`);
+          const over = await page.evaluate(() => document.documentElement.scrollWidth - innerWidth);
+          assert.ok(over <= 1, `${lang} at ${width}: ${over}px past`);
+          if (process.env.ARTIFACT_DIR) await page.locator('#view-groups .rt-group[data-id="why"]').screenshot({ path: path.join(process.env.ARTIFACT_DIR, `group-tokens-why-${engine}-${lang}-${width}.png`) });
           assert.deepEqual(errors, []);
         } finally {
           await ctx.close();

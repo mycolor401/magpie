@@ -1,8 +1,12 @@
 name: Repack deb
 
 # 不重新编译，只重新打包：拿 Release 里现有的 magpie-ios.deb（二进制已验证可用），
-# 换掉 DEBIAN 下的 postinst / prerm / control，重封后发回 Release；
-# 同时用 ios/RELEASE_NOTES.md 刷新 Release 说明。全程 ubuntu，不排队。
+# 换掉 DEBIAN 下的 postinst / prerm，重封后发回 Release；同时用
+# ios/RELEASE_NOTES.md 刷新说明。全程 ubuntu，不排队。
+#
+# 只在 ios/deb/** 变动时自动跑，或手动 workflow_dispatch。
+# 故意不把本文件和 RELEASE_NOTES.md 放进 paths：
+# 改 CI 配置或只改说明文字不应该触发一次下载 56MB + 重打包。
 
 on:
   workflow_dispatch:
@@ -10,8 +14,6 @@ on:
     branches: [ ios-ipa ]
     paths:
       - "ios/deb/**"
-      - "ios/RELEASE_NOTES.md"
-      - ".github/workflows/repack.yml"
 
 permissions:
   contents: write
@@ -62,9 +64,19 @@ jobs:
           cp ios/deb/postinst work/DEBIAN/postinst
           cp ios/deb/prerm work/DEBIAN/prerm
           chmod 755 work/DEBIAN/postinst work/DEBIAN/prerm
-          # 版本号往上推一位，Sileo 才会当升级处理
-          sed -i 's/^Version:.*/Version: 1.0-36-rootfs/' work/DEBIAN/control
+
+          # 版本号不能写死！否则会把已有的 1.0-42 倒退成 1.0-36，
+          # 设备上的 Sileo 就看不到升级了。
+          # 做法：保留基础版本，只在末尾递增 +repackN（dpkg 版本语法允许 +）。
+          OLD=$(grep '^Version:' work/DEBIAN/control | awk '{print $2}')
+          BASE=${OLD%%+repack*}
+          N=$(printf '%s' "$OLD" | sed -n 's/.*+repack\([0-9]*\)$/\1/p')
+          N=${N:-0}
+          NEW="${BASE}+repack$((N + 1))"
+          sed -i "s/^Version:.*/Version: $NEW/" work/DEBIAN/control
+          echo "version: $OLD -> $NEW"
           cat work/DEBIAN/control
+
           echo '--- postinst 关键行 ---'
           grep -nE "rootfs|magpie-gateway|ProgramArguments|ProcessType|MAGPIE_BUN" work/DEBIAN/postinst || true
 
@@ -83,16 +95,6 @@ jobs:
           dpkg-deb -e dist/magpie-ios.deb extracted
           ls -l extracted
           grep -c rootfs extracted/postinst || true
-
-      - name: Update release notes
-        if: success()
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          gh release edit ios-ipa \
-            --title "magpie iOS (越狱 deb)" \
-            --notes-file ios/RELEASE_NOTES.md
 
       - name: Upload to release
         env:

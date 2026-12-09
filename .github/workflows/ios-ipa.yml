@@ -230,7 +230,28 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          gh release edit ios-ipa --notes-file ios/RELEASE_NOTES.md
+          # 说明 = 手写的平台说明（ios/RELEASE_NOTES.md）+ 自动生成的版本块，
+          # 这样每次构建后说明里的版本/上游提交/sha256 都是真的，不用手工同步。
+          SHA=$(git log -1 --format=%h)
+          WHEN=$(git log -1 --format=%cd --date=short)
+          SIZE=$(du -h dist/magpie-ios.deb | cut -f1)
+          SUM=$(sha256sum dist/magpie-ios.deb | cut -d' ' -f1)
+          {
+            cat ios/RELEASE_NOTES.md
+            echo
+            echo '---'
+            echo
+            echo "**本版：\`${VERSION}\`**"
+            echo
+            echo '| | |'
+            echo '| --- | --- |'
+            echo "| 二进制对应提交 | \`${SHA}\`（${WHEN}） |"
+            echo "| 构建时间 | $(date -u '+%Y-%m-%d %H:%M UTC') |"
+            echo "| 大小 | ${SIZE} |"
+            echo "| sha256 | \`${SUM}\` |"
+          } > notes.md
+          gh release edit ios-ipa --title "magpie iOS (越狱 deb)" --notes-file notes.md
+          head -5 notes.md
 
       - name: Publish deb
         if: success()

@@ -426,6 +426,27 @@ var readsOut struct {
 	idle chan struct{} // closed when n drops to 0
 }
 
+// ReadsOutEnded waits up to within for the reads left out (readsOut) to
+// end, and answers how many still run. For tests: a read a test of
+// another package started (the gateway's, through KeyAllowance) runs on
+// into the next test's home and its swapped globals otherwise (#9373).
+func ReadsOutEnded(within time.Duration) int {
+	deadline := time.After(within)
+	for {
+		readsOut.Lock()
+		n, idle := readsOut.n, readsOut.idle
+		readsOut.Unlock()
+		if n == 0 {
+			return 0
+		}
+		select {
+		case <-idle:
+		case <-deadline:
+			return n
+		}
+	}
+}
+
 // goRead runs f as a read left out (readsOut).
 func goRead(f func()) {
 	readsOut.Lock()
@@ -1250,6 +1271,18 @@ func readAllowances(agent string) map[string]Allowance {
 			eased := map[string]func(string) bool{}
 			for user, a := range all {
 				key := agent + "/" + strings.ToLower(user)
+				if readings[user].AsOf != nil {
+					// a read that failed hands back the last good reading
+					// (keepLast, AsOf), which hasn't what replies told since
+					// (NoteCodexLimits): the allowance known stands. Taken
+					// instead, an account told at 84% by a reply went back
+					// to 80% and an eighth four-point turn took it to 92%
+					// of its 90% cap (#9237)
+					if was, ok := knownAllowance(c.m[agent], user); ok {
+						all[user] = was
+						continue
+					}
+				}
 				if c.renewed[key] > began {
 					// started again while this was read: not known till
 					// it is read again, at once
@@ -1715,4 +1748,15 @@ func (a Allowance) capLimits(model string) []Limit {
 		}
 	}
 	return out
+}
+
+// knownAllowance is user's allowance in m, the allowances last known,
+// matched as accounts are, without regard to case.
+func knownAllowance(m map[string]Allowance, user string) (Allowance, bool) {
+	for u, a := range m {
+		if strings.EqualFold(u, user) {
+			return a, true
+		}
+	}
+	return nil, false
 }

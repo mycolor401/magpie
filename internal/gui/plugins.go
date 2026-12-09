@@ -346,7 +346,14 @@ func pluginsState(ctx context.Context, w Windows) pluginsJSON {
 			break
 		}
 	}
-	looks := plugin.PendingUpdates().Looked
+	pu := plugin.PendingUpdates()
+	looks := pu.Looked
+	// the last look reaches the Installed list too, so its update controls do
+	// not wait for the slower /api/plugins/git ask or disappear after a restart
+	pending := map[string]plugin.Waiting{}
+	for _, wt := range pu.Waiting {
+		pending[wt.Spec] = wt
+	}
 	for _, e := range l.Plugins {
 		j := pluginEntryJSON{Entry: e, Error: errs[e.Spec], Providers: names[e.Spec], Version: plugin.Installed(e.Spec), Named: answered, OwnName: plugin.InstalledName(e.Spec), Auto: plugin.AutoUpdates(e), Pinned: plugin.Pinned(e.Spec)}
 		if plugin.Gateway(plugin.Target(e.Spec)) != "" {
@@ -370,7 +377,11 @@ func pluginsState(ctx context.Context, w Windows) pluginsJSON {
 			j.Package = plugin.Name(e.Spec)
 			j.Commit = plugin.ShortCommit(plugin.GitCommit(e.Spec))
 			if j.Pin = plugin.GitPin(e.Spec); j.Pin == "" {
-				j.Head = plugin.ShortCommit(plugin.GitHeadCached(e.Spec))
+				head := plugin.GitHeadCached(e.Spec)
+				if wt, ok := pending[e.Spec]; head == "" && ok && wt.Git {
+					head = wt.Latest
+				}
+				j.Head = plugin.ShortCommit(head)
 			}
 		}
 		if u, ok := plugin.LastUpdated(plugin.Name(e.Spec), time.Now().Add(-autoUpdatedFor)); ok && !plugin.IsPath(e.Spec) {
@@ -653,6 +664,8 @@ var (
 	updatePlugins = plugin.Update
 	upgradePlugin = plugin.Upgrade
 	dropLeftover  = plugin.RemoveLeftover
+	// how far Update all has gone, which GET /api/plugins/progress gives
+	updateProgress = plugin.UpdateProgress
 )
 
 func pluginRoutes(mux *http.ServeMux, w Windows) {
@@ -660,6 +673,13 @@ func pluginRoutes(mux *http.ServeMux, w Windows) {
 	// the updates waiting for the reader, which put a dot on Plugins
 	mux.HandleFunc("GET /api/plugins/updates", func(rw http.ResponseWriter, r *http.Request) {
 		writeJSON(rw, plugin.PendingUpdates())
+	})
+	// how far Update all has gone, in plugins: the page asks while its
+	// POST /api/plugins/update runs and fills the banner's bottom edge
+	// with done of total (0 of 0 when none runs)
+	mux.HandleFunc("GET /api/plugins/progress", func(rw http.ResponseWriter, r *http.Request) {
+		done, total := updateProgress()
+		writeJSON(rw, map[string]int{"done": done, "total": total})
 	})
 	// the market in parts, as the page draws it (#488): the plugins
 	// suggested, at once, then what npm says of the packages named

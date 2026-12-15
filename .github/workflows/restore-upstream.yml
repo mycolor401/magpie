@@ -2,12 +2,11 @@ name: Restore upstream release.yml
 
 # 一次性工具。ios-ipa 删掉了上游的 .github/workflows/release.yml，而上游
 # 12-11 / 12-12 又改了它，于是 sync PR 出现 delete/modify 冲突（405）。
+# 这里从上游原样 curl 取回该文件，保证字节一致。
 #
-# 这里从上游原样 curl 取回该文件，保证字节一致（手工誉写差一个字符
-# 就仍是冲突），提交后本文件自删。
-#
-# release.yml 只在 push v* tag 或手动触发时跑，我们从不打 tag，
-# 所以留着无害；而且留着就不会每次同步都冲突。
+# 上一版在 git push 步骤 exit 1，但日志要登录才看得到，所以这版把
+# git 状态、remote、push 输出全部写到 step summary（匆名可读），
+# 并备一条 Contents API 傅底路径。
 
 on:
   push:
@@ -48,24 +47,63 @@ jobs:
           set -euo pipefail
           curl -fsSL -o /tmp/upstream.yml \
             https://raw.githubusercontent.com/yetone/magpie/main/.github/workflows/release.yml
-          if cmp -s /tmp/upstream.yml .github/workflows/release.yml; then
-            echo "identical to upstream"
-          else
-            echo "::error::与上游不一致"; exit 1
-          fi
-
-      - name: Drop this one-shot workflow
-        run: rm -f .github/workflows/restore-upstream.yml
+          cmp /tmp/upstream.yml .github/workflows/release.yml && echo "identical to upstream"
 
       - name: Commit and push
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          set -euo pipefail
+          set -uo pipefail
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add -A .github/workflows
+
+          {
+            echo '### git state'
+            echo '```'
+            git status --short
+            git log --oneline -1
+            git rev-parse --abbrev-ref HEAD
+            git remote -v | sed 's#//[^@]*@#//***@#'
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
           if git diff --cached --quiet; then
             echo "nothing to commit"
             exit 0
           fi
-          git commit -m "chore: 从上游原样取回 release.yml，解除 sync PR 的 delete/modify 冲突 [skip ci]"
-          git push origin HEAD:ios-ipa
+          git commit -q -m "chore: 从上游原样取回 release.yml，解除 sync PR 的 delete/modify 冲突 [skip ci]"
+
+          if out=$(git push origin HEAD:refs/heads/ios-ipa 2>&1); then
+            echo "pushed via git"
+            echo '### push: ok (git)' >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          echo "git push failed:"; printf '%s\n' "$out"
+          {
+            echo '### git push failed, falling back to Contents API'
+            echo '```'
+            printf '%s\n' "$out" | sed 's#//[^@]*@#//***@#'
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          api="https://api.github.com/repos/$GITHUB_REPOSITORY/contents/.github/workflows/release.yml"
+          sha=$(curl -sS -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
+                "$api?ref=ios-ipa" | jq -r '.sha // empty')
+          base64 -w0 .github/workflows/release.yml > /tmp/b64.txt
+          jq -n --arg msg "chore: 从上游原样取回 release.yml [skip ci]" \
+                --arg br ios-ipa \
+                --rawfile c /tmp/b64.txt \
+                --arg s "$sha" \
+                '{message:$msg, branch:$br, content:($c|gsub("\\n";""))} + (if $s=="" then {} else {sha:$s} end)' \
+                > /tmp/payload.json
+          resp=$(curl -sS -X PUT -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
+                 --data @/tmp/payload.json "$api")
+          echo "$resp" | head -c 600
+          echo '### Contents API response'
+          echo '### Contents API response' >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          echo "$resp" | head -c 600 >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          echo "$resp" | grep -q '"content"' || exit 1

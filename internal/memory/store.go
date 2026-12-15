@@ -42,6 +42,7 @@ import (
 	"gopkg.in/yaml.v3"
 
 	"github.com/yetone/magpie/internal/appdir"
+	"github.com/yetone/magpie/internal/dirent"
 	"github.com/yetone/magpie/internal/edit"
 	"github.com/yetone/magpie/internal/filelock"
 	"github.com/yetone/magpie/internal/lastgood"
@@ -73,10 +74,12 @@ type meta struct {
 	DigestNoWhy bool                         `json:"digestNoWhy,omitempty"`
 	Published   time.Time                    `json:"published,omitzero"`
 	Dismissed   []string                     `json:"dismissed,omitempty"`
-	Removed     map[string]time.Time         `json:"removed,omitempty"`
-	Declined    []string                     `json:"declined,omitempty"`
-	Used        map[string]use               `json:"used,omitempty"`
-	Written     map[string]string            `json:"written,omitempty"`
+	// DismissedScoped: file.DismissedScoped
+	DismissedScoped map[string][]string  `json:"dismissedScoped,omitempty"`
+	Removed         map[string]time.Time `json:"removed,omitempty"`
+	Declined        []string             `json:"declined,omitempty"`
+	Used            map[string]use       `json:"used,omitempty"`
+	Written         map[string]string    `json:"written,omitempty"`
 }
 
 // use is when a search last returned a memory, and how often, and the
@@ -319,6 +322,12 @@ func cloneFileDeep(src *file) *file {
 		}
 	}
 	out.Dismissed = slices.Clone(src.Dismissed)
+	if src.DismissedScoped != nil {
+		out.DismissedScoped = make(map[string][]string, len(src.DismissedScoped))
+		for k, v := range src.DismissedScoped {
+			out.DismissedScoped[k] = slices.Clone(v)
+		}
+	}
 	out.Removed = maps.Clone(src.Removed)
 	out.Declined = slices.Clone(src.Declined)
 	out.seen = maps.Clone(src.seen)
@@ -393,13 +402,83 @@ func snapshotMatches(dir string, es []os.DirEntry) bool {
 	return metaSize == memSnap.metaSize && metaMod.Equal(memSnap.metaMod)
 }
 
+// listedMatches is snapshotMatches from one bulk listing of dir
+// (getattrlistbulk on macOS) instead of a ReadDir and an lstat of every
+// file: readShared runs on each search, digest and publish check, and with
+// a few hundred memories those lstats were ~4.5 MB of a live idle
+// gateway's 5 minutes. listed is false where the system has no such
+// listing, the folder couldn't be read, or an entry the snapshot judges by
+// its lstat isn't a regular file; the caller then asks snapshotMatches.
+func listedMatches(dir string) (match, listed bool) {
+	if memSnap.file == nil || memSnap.dir != dir {
+		return false, false
+	}
+	metaExist, hasMetaOther, journal, odd := false, false, false, false
+	var metaSize, metaMod int64
+	seen := 0
+	same := true
+	ok := dirent.Each(dir, func(name string, s dirent.Stat) bool {
+		switch {
+		case name == journalName:
+			journal = true
+			return false
+		case name == metaName:
+			if s.Mode != 0 {
+				odd = true
+				return false
+			}
+			metaExist, metaSize, metaMod = true, s.Size, s.Mod
+			return true
+		case strings.HasPrefix(name, metaName):
+			hasMetaOther = true
+			return true
+		}
+		id, ok := strings.CutSuffix(name, ".md")
+		if s.Mode == fs.ModeDir || !ok || !validID(id) {
+			return true
+		}
+		if s.Mode != 0 {
+			odd = true
+			return false
+		}
+		i, found := slices.BinarySearchFunc(memSnap.md, name, func(m mdStamp, name string) int { return strings.Compare(m.name, name) })
+		if !found || memSnap.md[i].size != s.Size || memSnap.md[i].mod.UnixNano() != s.Mod {
+			same = false
+			return false
+		}
+		seen++
+		return true
+	})
+	switch {
+	case journal:
+		return false, true
+	case odd || !ok:
+		return false, false
+	case !same || seen != len(memSnap.md) || metaExist != memSnap.metaExist:
+		return false, true
+	case !metaExist:
+		if hasMetaOther {
+			return false, true
+		}
+		_, err := os.Stat(Path())
+		return errors.Is(err, fs.ErrNotExist), true
+	}
+	return metaSize == memSnap.metaSize && metaMod == memSnap.metaMod.UnixNano(), true
+}
+
 // readShared reads memory from Dir under mu, returning the cached read-only
 // snapshot when nothing in Dir has changed. Callers must not mutate it.
 func readShared() (*file, error) {
 	dir := Dir()
-	es, dirErr := os.ReadDir(dir)
-	if dirErr == nil && snapshotMatches(dir, es) {
+	var dirErr error
+	if match, listed := listedMatches(dir); match {
 		return memSnap.file, nil
+	} else if !listed {
+		var es []os.DirEntry
+		es, dirErr = os.ReadDir(dir)
+		if dirErr == nil && snapshotMatches(dir, es) {
+			return memSnap.file, nil
+		}
 	}
 	if errors.Is(dirErr, fs.ErrNotExist) && memSnap.file != nil && memSnap.dir == dir && !memSnap.metaExist && len(memSnap.md) == 0 {
 		if _, err := os.Stat(Path()); errors.Is(err, fs.ErrNotExist) {
@@ -429,11 +508,12 @@ func readShared() (*file, error) {
 		}
 		f.metaB = b
 		f.Projects, f.Digest, f.DigestFor, f.DigestNoWhy, f.Published, f.Dismissed, f.Removed, f.Declined = mt.Projects, mt.Digest, mt.DigestFor, mt.DigestNoWhy, mt.Published, mt.Dismissed, mt.Removed, mt.Declined
+		f.DismissedScoped = mt.DismissedScoped
 		if mt.Written != nil {
 			f.written = mt.Written
 		}
 	}
-	es, err = os.ReadDir(dir)
+	es, err := os.ReadDir(dir)
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		memSnap.file = nil
 		return nil, err
@@ -571,7 +651,7 @@ func writeMetaOnly(f *file) error {
 		written = map[string]string{}
 	}
 	mt := meta{Version: 1, Projects: f.Projects, Digest: f.Digest, DigestFor: f.DigestFor, DigestNoWhy: f.DigestNoWhy, Published: f.Published, Dismissed: f.Dismissed,
-		Removed: f.Removed, Declined: f.Declined, Written: written}
+		Removed: f.Removed, Declined: f.Declined, Written: written, DismissedScoped: f.DismissedScoped}
 	kept := make(map[string]bool, len(f.Memories))
 	for _, m := range f.Memories {
 		if !validID(m.ID) || f.broken[m.ID] || kept[m.ID] {
@@ -646,7 +726,7 @@ func write(f *file) error {
 		written = map[string]string{}
 	}
 	mt := meta{Version: 1, Projects: f.Projects, Digest: f.Digest, DigestFor: f.DigestFor, DigestNoWhy: f.DigestNoWhy, Published: f.Published, Dismissed: f.Dismissed,
-		Removed: f.Removed, Declined: f.Declined, Written: written}
+		Removed: f.Removed, Declined: f.Declined, Written: written, DismissedScoped: f.DismissedScoped}
 	var ops []op
 	kept := map[string]bool{}
 	for _, m := range f.Memories {

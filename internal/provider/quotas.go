@@ -15,10 +15,12 @@ import (
 // Quotas is what is left everywhere magpie can ask: the signed-in
 // subscriptions' windows, the plans bought with a key, and the keys'
 // balances, as the Usage page shows them. The vendors are asked at once;
-// what doesn't answer before ctx ends comes back with an error.
+// what doesn't answer before ctx ends comes back with an error. A read on
+// a timer (ReadEvery) another read has covered, or one kept only
+// (KeptOnly), gives what was read last instead (quota_clock.go).
 func Quotas(ctx context.Context) []SubscriptionQuota {
-	subs, plans, balances := quotas(ctx)
-	return cardsServed(subs, plans, balances, LastServed())
+	subs, plans, balances := quotas(timedRead(ctx, time.Now()))
+	return withSignInEnds(cardsServed(subs, plans, balances, LastServed()), time.Now())
 }
 
 // InProviderOrder is qs in the order the user put the providers in on the
@@ -93,9 +95,12 @@ type Quota struct {
 	BalanceSplit []BalancePart `json:"balanceSplit,omitempty"`
 	// SharedBalance is the first of the keys whose Balance is this key's
 	// account's too (SubscriptionQuota's)
-	SharedBalance string     `json:"sharedBalance,omitempty"`
-	Error         string     `json:"error,omitempty"`
-	AsOf          *time.Time `json:"asOf,omitempty"` // the cached reading's time, nil for a new one
+	SharedBalance string `json:"sharedBalance,omitempty"`
+	// CreditsPool is the first of the ChatGPT accounts whose workspace's
+	// credits this Balance is (SubscriptionQuota's): add it up once
+	CreditsPool string     `json:"creditsPool,omitempty"`
+	Error       string     `json:"error,omitempty"`
+	AsOf        *time.Time `json:"asOf,omitempty"` // the cached reading's time, nil for a new one
 	// ReadDeferred says no request was made this time, rather than one failed.
 	ReadDeferred bool `json:"readDeferred,omitempty"`
 	// ReadWhenAsked: AsOf is the reading the user last asked for
@@ -110,6 +115,9 @@ type Quota struct {
 	// "auto", over when "off", either when "".
 	Until *time.Time `json:"until,omitempty"`
 	Renew string     `json:"renew,omitempty"`
+	// SignInEnds is SubscriptionQuota's: when a Claude account's sign-in
+	// ends, set only within a week of it or past it.
+	SignInEnds *time.Time `json:"signInEnds,omitempty"`
 	// Resets are a Codex account's rate-limit resets, when it holds any.
 	Resets *ResetCredits `json:"resets,omitempty"`
 	// ResetsUsed are the Codex account's resets magpie spent, newest
@@ -130,6 +138,12 @@ type Quota struct {
 	// of the key plan whose card this account's stands in for (#1515).
 	Alias string `json:"alias,omitempty"`
 	Seat  string `json:"seat,omitempty"`
+	// Pin is the account or key the card is of, "<provider>/<id>", as GET
+	// /v1/magpie/accounts names it (pin) and X-Magpie-Account takes it:
+	// what a client matches a model's accounts to their cards by (#9883).
+	// "" when no one account of this computer's is known to be it
+	// (quota_pin.go).
+	Pin string `json:"pin,omitempty"`
 }
 
 // QuotaSpan is one window of an allowance: how much of it is used and
@@ -166,9 +180,17 @@ type QuotaSpan struct {
 	// Outlasts is how much of what is left outlasts the reset
 	// (QuotaWindow.Outlasts)
 	Outlasts float64 `json:"outlasts,omitempty"`
+	// Free: what is left was given for nothing (QuotaWindow.Free)
+	Free bool `json:"free,omitempty"`
 	// Balance is how much is left in Unit, a prepaid wallet's reading
 	// (QuotaWindow.Balance, #3950): Used and Remaining are then no share.
 	Balance *float64 `json:"balance,omitempty"`
+	// BalanceText is the plugin's own words for Balance
+	// (QuotaWindow.BalanceText, #9532)
+	BalanceText string `json:"balanceText,omitempty"`
+	// Marker is where the meter draws its plugin's line
+	// (QuotaWindow.Marker, #9314)
+	Marker *float64 `json:"marker,omitempty"`
 	// Spent is what magpie counted such a wallet spending since
 	// SpentSince, its period's first reading (QuotaWindow.Spent, #5770).
 	Spent      *float64   `json:"spent,omitempty"`
@@ -205,7 +227,7 @@ var ReckonHolds func(qs []SubscriptionQuota, now time.Time) []SubscriptionQuota
 // QuotaReport is Quotas as Quota, the reset times made absolute from now.
 func QuotaReport(ctx context.Context, now time.Time) []Quota {
 	subs, plans, balances := quotas(ctx)
-	return withServed(quotaReport(subs, plans, balances, now), LastServed())
+	return withServed(quotaReport(withSignInEnds(subs, now), plans, balances, now), LastServed())
 }
 
 // KeptQuotaReport is QuotaReport from what was last read (CachedCards),
@@ -250,18 +272,19 @@ func cardsReport(subs, plans, balances []SubscriptionQuota, now time.Time, holds
 		subs, plans, balances = all[:ns], all[ns:ns+np], all[ns+np:]
 	}
 	out := []Quota{}
+	var pins cardPins
 	for _, g := range []struct {
 		kind string
 		qs   []SubscriptionQuota
 	}{{"subscription", subs}, {"plan", plans}, {"balance", balances}} {
 		for _, q := range g.qs {
 			r := Quota{Provider: q.Provider, Name: q.Name, Kind: g.kind, Plan: q.Plan, User: q.User, AsOf: q.AsOf, ReadAt: q.ReadAt, ReadDeferred: q.ReadDeferred, ReadWhenAsked: q.ReadWhenAsked, ReadError: q.ReadError,
-				Windows: []QuotaSpan{}, Balance: q.Balance, BalanceSplit: q.BalanceSplit, SharedBalance: q.SharedBalance, Error: q.Error, Until: q.Until, Renew: q.Renew, Resets: q.Resets, ResetsUsed: q.ResetsUsed, Actions: q.Actions, From: q.From, Alias: q.Alias, Seat: q.Seat}
+				Windows: []QuotaSpan{}, Balance: q.Balance, BalanceSplit: q.BalanceSplit, SharedBalance: q.SharedBalance, CreditsPool: q.CreditsPool, Error: q.Error, Until: q.Until, Renew: q.Renew, SignInEnds: q.SignInEnds, Resets: q.Resets, ResetsUsed: q.ResetsUsed, Actions: q.Actions, From: q.From, Alias: q.Alias, Seat: q.Seat, Pin: pins.pin(q)}
 			// a pool's own windows stand in for the models' drawing on it,
 			// as the usage page shows them
 			for _, w := range PooledWindows(q.Windows) {
 				s := QuotaSpan{Unlimited: w.Unlimited, Name: w.Name, Used: w.Used, Remaining: max(0, 100-w.Used), ResetsAt: w.ResetsAt, NotReadSince: w.NotReadSince, Display: w.Display, Text: w.Text, Lane: w.Lane,
-					Amount: w.Amount, Limit: w.Limit, Unit: w.Unit, Pool: w.Pool, RunsOutAt: w.RunsOutAt, RunsOut: w.RunsOut, Outlasts: w.Outlasts, Balance: w.Balance,
+					Amount: w.Amount, Limit: w.Limit, Unit: w.Unit, Pool: w.Pool, RunsOutAt: w.RunsOutAt, RunsOut: w.RunsOut, Outlasts: w.Outlasts, Free: w.Free, Balance: w.Balance, BalanceText: w.BalanceText, Marker: w.Marker,
 					Spent: w.Spent, SpentSince: w.SpentSince, Holds: w.Holds, HoldsWhy: w.HoldsWhy, Spend: w.Spend, SpendWhy: w.SpendWhy, Aside: w.Aside, Credits: w.Credits, Group: w.Group}
 				if s.ResetsAt == nil && w.ResetSecs > 0 {
 					t := now.Add(time.Duration(w.ResetSecs) * time.Second)
@@ -290,6 +313,16 @@ func BalanceText(b float64, unit string) string {
 		whole = "-" + whole
 	}
 	return strings.TrimSpace(whole+" "+unit) + " left"
+}
+
+// WalletText is a wallet window's figure as it is said: the plugin's own
+// words for it when it gave them (QuotaWindow.BalanceText, #9532), else
+// BalanceText's.
+func WalletText(b float64, unit, said string) string {
+	if said = strings.TrimSpace(said); said != "" {
+		return said
+	}
+	return BalanceText(b, unit)
 }
 
 // ResetClock is when a window starts again, on the clock: "14:30" today,

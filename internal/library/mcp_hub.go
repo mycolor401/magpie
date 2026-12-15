@@ -54,6 +54,7 @@ import (
 	"github.com/yetone/magpie/internal/agent"
 	"github.com/yetone/magpie/internal/gateway"
 	"github.com/yetone/magpie/internal/mcpauth"
+	"github.com/yetone/magpie/internal/proc"
 )
 
 func init() { gateway.MCPHub = theHub{} }
@@ -83,11 +84,10 @@ func SetMCPHub(on bool) (*Result, error) {
 const HubDirect = "direct"
 
 // inHub is whether the hub gives s to agent id: every server but one the
-// user keeps direct (Server.Hub), and magpie's own image server to an
-// agent in WSL, which is given it run in its distro (mcpFile.side) for the
-// paths it saves to be the agent's.
+// user keeps direct (Server.Hub), and Image, Artifacts and Vision for an agent
+// in WSL, which run through interop with its distro's paths (mcpFile.side).
 func inHub(s *Server, id string) bool {
-	return s.Hub != HubDirect && (!isSelf(s) || !strings.Contains(id, "@wsl:"))
+	return s.Hub != HubDirect && (!usesWSLPaths(s) || !strings.Contains(id, "@wsl:"))
 }
 
 // ServerHub shares a server through the hub, or keeps it each agent's own
@@ -116,13 +116,19 @@ func (l *Library) hubServerFor(t *Target) *Server {
 	s := &Server{Name: HubEntry, Transport: "http", URL: base + gateway.HubMCPPath + url.PathEscape(id)}
 	if k := agent.KeyAt(base); k != gateway.Token {
 		s.Headers = map[string]string{"Authorization": "Bearer " + k}
-	} else if t.MCP != nil && t.MCP.Format == fmtPIDesktop && loopbackBase(base) {
+	}
+	if t.MCP != nil && t.MCP.Format == fmtPIDesktop && loopbackBase(base) {
 		// PI-Desktop's MCP client is Electron's net.fetch, which sends
 		// Chromium's Mozilla/ agent and Sec-Fetch-Site: none: the hub
 		// key tells it apart from a web page (gateway.HubKey). It counts
-		// only from this computer, so it goes only to a loopback address
+		// only from this computer, so it goes only to a loopback address,
+		// beside the local key while one is asked here (a key says who
+		// may call, not that it isn't a page)
 		if hk := gateway.HubKey(); hk != "" {
-			s.Headers = map[string]string{gateway.HubKeyHeader: hk}
+			if s.Headers == nil {
+				s.Headers = map[string]string{}
+			}
+			s.Headers[gateway.HubKeyHeader] = hk
 		}
 	}
 	ss := l.hubServers(id)
@@ -184,7 +190,7 @@ const hubCallMargin = 10
 func hubEntryCall(ss []*Server) int {
 	most := 0
 	for _, s := range ss {
-		most = max(most, s.CallTimeout)
+		most = max(most, s.callSecs())
 	}
 	if time.Duration(most)*time.Second <= gateway.HubCallWait() {
 		return 0
@@ -208,19 +214,28 @@ func hubEntryOne() int {
 }
 
 // HubLink is the link that adds the hub to app, at this computer's
-// gateway (HubMCPAll, which needs no key here), through the install link
-// its vendor documents: Cursor's cursor://anysphere.cursor-deeplink/mcp/install
-// (docs.cursor.com, "MCP install links") and VS Code's vscode:mcp/install
+// gateway (HubMCPAll, which needs no key here unless one is asked of this
+// computer's apps too), through the install link its vendor documents:
+// Cursor's cursor://anysphere.cursor-deeplink/mcp/install (docs.cursor.com,
+// "MCP install links") and VS Code's vscode:mcp/install
 // (code.visualstudio.com, "Add an MCP server": URL handler). Each app asks
 // its user before it adds the server.
 func HubLink(app string) (string, error) {
 	u := strings.TrimRight(gateway.URL(), "/") + gateway.HubMCPAll
+	// with the key, while one is asked of this computer's apps too
+	// (gateway.KeyHere): both links take the server's headers
+	keyed := func(cfg map[string]any) map[string]any {
+		if k := agent.KeyAt(gateway.URL()); k != gateway.Token {
+			cfg["headers"] = map[string]string{"Authorization": "Bearer " + k}
+		}
+		return cfg
+	}
 	switch app {
 	case "cursor":
-		cfg, _ := json.Marshal(map[string]string{"url": u})
+		cfg, _ := json.Marshal(keyed(map[string]any{"url": u}))
 		return "cursor://anysphere.cursor-deeplink/mcp/install?name=" + HubEntry + "&config=" + base64.StdEncoding.EncodeToString(cfg), nil
 	case "vscode":
-		cfg, _ := json.Marshal(map[string]string{"name": HubEntry, "type": "http", "url": u})
+		cfg, _ := json.Marshal(keyed(map[string]any{"name": HubEntry, "type": "http", "url": u}))
 		return "vscode:mcp/install?" + url.QueryEscape(string(cfg)), nil
 	}
 	return "", fmt.Errorf("magpie has no install link for %q", app)
@@ -303,10 +318,7 @@ func (l *Library) sharerWrote(t *Target, name string) bool {
 
 type theHub struct{}
 
-func (theHub) On() bool {
-	l, err := readSaved()
-	return err == nil && l.MCPHub
-}
+func (theHub) On() bool { return hubOn() }
 
 // hubServers are the servers the hub gives agent, by name: for "" (the
 // address any other app is given), every server in the library.
@@ -406,9 +418,15 @@ func hubAbouts(ss []*Server) []gateway.HubServer {
 // hereOnly is whether s acts as this computer's user beyond what its
 // tools' arguments say (gateway.HubServer's HereOnly): Magpie Browser and
 // another magpie's router (keepsSession), and magpie's image, memory,
-// sessions and settings servers.
+// sessions, settings and mailbox servers.
 func hereOnly(s *Server) bool {
-	return keepsSession(s) || isSelf(s) || isMemory(s) || isSessions(s) || isSettings(s)
+	return keepsSession(s) || isSelf(s) || isMemory(s) || isSessions(s) || isSettings(s) || isMailbox(s)
+}
+
+// isMailbox is whether s is magpie's own mailbox server (`magpie mcp
+// mailbox`), where this computer's agents write to each other.
+func isMailbox(s *Server) bool {
+	return !s.Remote() && len(s.Args) >= 2 && s.Args[0] == "mcp" && s.Args[1] == "mailbox"
 }
 
 // isSettings is whether s is magpie's own settings server (`magpie mcp
@@ -456,8 +474,10 @@ func ownRoute(s *Server) string {
 // magpie's own folder, so its bridge names neither (czr on Discord: a
 // page Pi published through the router was sent to Claude Code, in the
 // user's home). Its other tools read no folder and keep no agent.
+// Magpie Mailbox's post keeps the agent that posted and its folder, as
+// publish does; reading keeps nothing.
 func wantsCaller(s *Server, tool string) bool {
-	return isSelf(s) || isMemory(s) || (serverKey(s) == artifactsKey && tool == artifactPublish)
+	return isSelf(s) || isMemory(s) || (serverKey(s) == artifactsKey && tool == artifactPublish) || (isMailbox(s) && tool == "post")
 }
 
 // visitorServers are ss without those the hub's caller of ctx isn't
@@ -1347,8 +1367,13 @@ func dialStdio(s *Server, changed func()) (*streamConn, error) {
 		return nil, healthErr(*bad)
 	}
 	var exitErr error
-	exited := make(chan struct{})
-	go func() { exitErr = tree.Wait(); close(exited) }()
+	exited, read := make(chan struct{}), make(chan struct{})
+	before, grace := beforeServerRead, proc.OutputGrace
+	go func() {
+		exitErr = tree.Wait()
+		close(exited)
+		closeOut(stdout, read, grace)
+	}()
 	var wmu sync.Mutex
 	c := &streamConn{}
 	c.send = func(_ context.Context, b []byte) error {
@@ -1372,11 +1397,13 @@ func dialStdio(s *Server, changed func()) (*streamConn, error) {
 		stop()
 	}
 	go func() {
+		before(exited)
 		sc := bufio.NewScanner(stdout)
 		sc.Buffer(make([]byte, 64*1024), 16<<20)
 		for sc.Scan() {
 			c.read(sc.Bytes(), changed)
 		}
+		close(read)
 		// its output ended: it is ending, and says why once it has
 		select {
 		case <-exited:

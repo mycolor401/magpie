@@ -47,9 +47,13 @@ Send `magpie-<your-app-id>` (`Authorization: Bearer magpie-acme`, or
 log and the routing rules that match on agents. Without it, magpie counts
 the call by the first word of your `User-Agent` (`Acme/1.4 (darwin)` is
 `Acme`); an SDK's own User-Agent (`OpenAI/JS …`, `ai-sdk/…`) would count it
-as that SDK. From another computer (Settings → Network and sharing → Share on local network) the
-key must be one of the user's gateway keys, and the User-Agent names your
-app.
+as that SDK. With an SDK's User-Agent or none, a gateway key the user made
+names the call by its own name (a key named `Home Assistant` counts as
+`Home-Assistant`); an Electron app is counted by the name its User-Agent
+gives before Chrome's, and a web page by its site. From another computer
+(Settings → Network and sharing → Share on local network) the key must be
+one of the user's gateway keys, and the User-Agent, or else the key's name,
+names your app.
 
 **Models.** `GET /v1/models` lists what the user has turned on: `id`
 (`provider/model`, or a routing group's name, which you send as it is),
@@ -70,7 +74,11 @@ rerank, text-to-speech and speech-to-text models with
 `/v1/embeddings`, `/v1/rerank`, `/v1/audio/speech` or
 `/v1/audio/transcriptions`, never to a chat route. Cherry Studio, which
 can't ask and tells an image or embedding model from a chat one by its
-id, is listed every kind but speech and transcription.
+id, is listed every kind but speech and transcription. So is a gateway
+key set to (Gateway keys › the key's menu › Advanced › Models listed, or
+`magpie gateway-key kinds <id> all`), for an app that can't ask either,
+and only the models the key may use. `GET /v1/models/{id}` finds a model
+of any kind by its id.
 
 **A vendor's own fields.** `/v1/images/generations` and `/v1/videos`
 take OpenAI's fields and pass the others on to a vendor that takes them:
@@ -95,7 +103,15 @@ paths still work for a key picked for images and video.
 and `GET /v1/magpie/route?session=<id>` says which model a routing group
 picked for the turn and the fallbacks it tried, before the first token
 (long-poll with `after=<seq>&wait=<s>`). `GET /v1/magpie/quotas` lists the
-user's subscription allowances, and `GET /v1/magpie/usage` and
+user's subscription allowances, each with the `pin` of its account. A
+model's allowance is that of the one account serving it: the accounts of
+`GET /v1/magpie/accounts?models=1` that are `on`, whose `provider` is the
+model's `owned_by` and whose `models` hold the rest of its id, each
+matched to its quotas entry by `pin`. With several there is no one
+allowance (routing picks among them; pin a request with
+`X-Magpie-Account: <pin>` to use one), and a routing group, a key's alias
+or a bare id has none
+([details](reference.md#connecting-anything-else)). `GET /v1/magpie/usage` and
 `/v1/magpie/usage/requests` the Usage page's numbers and its requests
 (with `session`, and `subagent`/`parent_agent` for a Claude Code
 subagent's call). `/v1/magpie/usage` is the gateway summary alone.
@@ -188,8 +204,9 @@ config, so it is not how an app registers itself.
   and agent rows come from adapters in magpie's source.
 - `magpie://import` links add a *provider* (a source of models, with its
   key), not an agent or an app; see [Import links](reference.md#import-links).
-- `magpie://plugin?name=<npm package>` and a plugin page's
-  `magpie.openPlugin(name)` open the package's sheet in Plugins, where the
+- `magpie://plugin?name=<npm package or github:owner/repo>` (and its web
+  share link `https://usemagpie.ai/p/…`) and a plugin page's
+  `magpie.openPlugin(name)` open the plugin's sheet in Plugins, where the
   user reads it and presses Install; neither installs it. See
   [Plugin links](reference.md#plugin-links).
 
